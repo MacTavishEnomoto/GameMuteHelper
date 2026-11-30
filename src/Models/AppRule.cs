@@ -24,21 +24,15 @@ namespace GameMuteHelper.Models
 
     internal static class AudioModes
     {
-        public const string Mute = "mute";
         public const string Attenuate = "attenuate";
 
-        public const int MinVolumePercent = 5;
+        public const int MinVolumePercent = 1;
         public const int MaxVolumePercent = 90;
         public const int DefaultVolume = 30;
 
         public static string Normalize(string m)
         {
-            return string.Equals(m, Attenuate, StringComparison.OrdinalIgnoreCase) ? Attenuate : Mute;
-        }
-
-        public static bool IsAttenuate(string m)
-        {
-            return Normalize(m) == Attenuate;
+            return Attenuate;
         }
 
         public static int ClampVolume(int v)
@@ -46,11 +40,6 @@ namespace GameMuteHelper.Models
             if (v < MinVolumePercent) v = MinVolumePercent;
             if (v > MaxVolumePercent) v = MaxVolumePercent;
             return v;
-        }
-
-        public static string ShortLabel(string m)
-        {
-            return IsAttenuate(m) ? "降低音量" : "完全静音";
         }
     }
 
@@ -74,7 +63,7 @@ namespace GameMuteHelper.Models
             LimitFps = false;
             Fps = LimitMethods.DefaultBudgetPercent;
             AutoMinimize = false;
-            AudioMode = AudioModes.Mute;
+            AudioMode = AudioModes.Attenuate;
             AudioVolume = AudioModes.DefaultVolume;
         }
 

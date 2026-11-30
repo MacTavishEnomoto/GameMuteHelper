@@ -112,122 +112,68 @@ namespace GameMuteHelper.Core
             track.LastSeenUtc = now;
 
             OriginalSnapshot snap = GetOrCreateSnapshot(appName, track.OriginalMuted, track.OriginalVolume, now);
-            bool attenuate = AudioModes.IsAttenuate(rule.AudioMode);
+            int wantPct = rule.EffectiveVolumePercent;
 
-            if (attenuate)
+            // 若之前曾静音过，解除静音
+            if (track.WeMuted && s.Muted)
             {
-                int wantPct = rule.EffectiveVolumePercent;
-                // 若之前是我们静音的，先解除静音
-                if (track.WeMuted && s.Muted)
-                {
-                    if (AudioEngine.SetMute(s.InstanceId, false)) track.WeMuted = false;
-                }
-                else if (!s.Muted)
-                {
-                    track.WeMuted = false;
-                }
-
-                // 若用户原本就手动静音了该应用，保持原样不强行取消静音
-                if (track.OriginalMuted)
-                {
-                    isMuted = true;
-                    return;
-                }
-
-                float target = Math.Min(track.OriginalVolume, wantPct / 100f);
-                track.RemoveAfterFade = false;
-                track.MuteAfterFade = false;
-
-                // 关键自愈：无论之前是否已降过，只要真实音量偏离目标（例如游戏切场景重置为 100%），立刻重新拉回目标
-                if (Math.Abs(s.Volume - target) >= VolumeEpsilon)
-                {
-                    bool alreadyFadingToTarget = track.Fading && Math.Abs(track.FadeTo - target) < VolumeEpsilon;
-                    if (!alreadyFadingToTarget)
-                    {
-                        if (FadeMs <= 0)
-                        {
-                            if (AudioEngine.SetVolume(s.InstanceId, target))
-                            {
-                                track.LastWrittenVolume = target;
-                                track.WeAttenuated = true;
-                                track.Fading = false;
-                                snap.Intervened = true;
-                                Emit(string.Format("{0} 切至后台 · 音量已降至 {1}%", appName, wantPct));
-                            }
-                        }
-                        else
-                        {
-                            track.WeAttenuated = true;
-                            track.Fading = true;
-                            track.FadeFrom = s.Volume;
-                            track.FadeTo = target;
-                            track.FadeStartUtc = now;
-                            track.FadeRetryAfterUtc = DateTime.MinValue;
-                            snap.Intervened = true;
-                            Emit(string.Format("{0} 切至后台 · 音量渐降至 {1}%", appName, wantPct));
-                        }
-                    }
-                }
-                else
-                {
-                    track.WeAttenuated = true;
-                    track.LastWrittenVolume = s.Volume;
-                    snap.Intervened = true;
-                }
-
-                attenuatedPct = wantPct;
-                isMuted = true;
+                if (AudioEngine.SetMute(s.InstanceId, false)) track.WeMuted = false;
             }
-            else
+            else if (!s.Muted)
             {
-                // 完全静音模式：如果之前降过音量，先恢复音量再静音；如果游戏自己取消了静音，立刻重新静音
-                if (track.WeAttenuated && Math.Abs(s.Volume - track.OriginalVolume) >= VolumeEpsilon)
+                track.WeMuted = false;
+            }
+
+            // 若用户原本就手动静音了该应用，保持原样不强行取消静音
+            if (track.OriginalMuted)
+            {
+                isMuted = true;
+                return;
+            }
+
+            float target = Math.Min(track.OriginalVolume, wantPct / 100f);
+            track.RemoveAfterFade = false;
+            track.MuteAfterFade = false;
+
+            // 自愈对账：只要真实音量偏离目标（例如游戏切场景重置为 100%），立刻重新拉回目标
+            if (Math.Abs(s.Volume - target) >= VolumeEpsilon)
+            {
+                bool alreadyFadingToTarget = track.Fading && Math.Abs(track.FadeTo - target) < VolumeEpsilon;
+                if (!alreadyFadingToTarget)
                 {
                     if (FadeMs <= 0)
                     {
-                        if (AudioEngine.SetVolume(s.InstanceId, track.OriginalVolume))
+                        if (AudioEngine.SetVolume(s.InstanceId, target))
                         {
-                            track.LastWrittenVolume = track.OriginalVolume;
-                            track.WeAttenuated = false;
+                            track.LastWrittenVolume = target;
+                            track.WeAttenuated = true;
                             track.Fading = false;
-                        }
-                    }
-                    else if (!track.Fading || !track.MuteAfterFade)
-                    {
-                        track.Fading = true;
-                        track.FadeFrom = s.Volume;
-                        track.FadeTo = track.OriginalVolume;
-                        track.FadeStartUtc = now;
-                        track.FadeRetryAfterUtc = DateTime.MinValue;
-                        track.RemoveAfterFade = false;
-                        track.MuteAfterFade = true;
-                    }
-                }
-                else
-                {
-                    track.WeAttenuated = false;
-                }
-
-                if (!track.WeAttenuated && !track.Fading)
-                {
-                    if (!s.Muted)
-                    {
-                        if (AudioEngine.SetMute(s.InstanceId, true))
-                        {
-                            track.WeMuted = true;
                             snap.Intervened = true;
-                            Emit(appName + " 切至后台 · 已静音");
+                            Emit(string.Format("{0} 切至后台 · 音量已降至 {1}%", appName, wantPct));
                         }
                     }
                     else
                     {
-                        if (!track.OriginalMuted) track.WeMuted = true;
+                        track.WeAttenuated = true;
+                        track.Fading = true;
+                        track.FadeFrom = s.Volume;
+                        track.FadeTo = target;
+                        track.FadeStartUtc = now;
+                        track.FadeRetryAfterUtc = DateTime.MinValue;
                         snap.Intervened = true;
+                        Emit(string.Format("{0} 切至后台 · 音量渐降至 {1}%", appName, wantPct));
                     }
                 }
-
-                isMuted = true;
             }
+            else
+            {
+                track.WeAttenuated = true;
+                track.LastWrittenVolume = s.Volume;
+                snap.Intervened = true;
+            }
+
+            attenuatedPct = wantPct;
+            isMuted = true;
         }
 
         // 前台或关闭音频接管时的恢复对账

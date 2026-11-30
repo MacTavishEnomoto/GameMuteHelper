@@ -100,26 +100,21 @@ namespace GameMuteHelper.Core
             return true;
         }
 
-        public void UpdateAudioRule(string procName, bool audioOn, string audioMode, int volumePercent)
+        public void UpdateAudioRule(string procName, bool audioOn, int volumePercent)
         {
             AppRule r;
             if (!_rules.TryGetValue(procName, out r)) return;
 
             bool muteChanged = (r.Mute != audioOn);
-            string normalizedMode = AudioModes.Normalize(audioMode);
-            bool modeChanged = !normalizedMode.Equals(AudioModes.Normalize(r.AudioMode), StringComparison.OrdinalIgnoreCase);
-
             r.Mute = audioOn;
-            r.AudioMode = normalizedMode;
+            r.AudioMode = AudioModes.Attenuate;
             r.AudioVolume = AudioModes.ClampVolume(volumePercent);
 
-            if (muteChanged || modeChanged) _audio.RestoreImmediateForApp(procName);
+            if (muteChanged && !audioOn) _audio.RestoreImmediateForApp(procName);
             SaveConfig();
 
-            string modeText = AudioModes.IsAttenuate(r.AudioMode)
-                ? string.Format("后台降至 {0}%", r.EffectiveVolumePercent)
-                : "后台完全静音";
-            Emit(string.Format("已更新 {0}：{1}", procName, audioOn ? modeText : "音频干预关闭"));
+            Emit(string.Format("已更新 {0}：{1}", procName,
+                audioOn ? string.Format("后台音量降至 {0}%", r.EffectiveVolumePercent) : "后台降音量已关闭"));
         }
 
         public void UpdateLimitRule(string procName, bool enabled, bool autoMinimize)

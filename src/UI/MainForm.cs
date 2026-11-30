@@ -229,7 +229,7 @@ namespace GameMuteHelper.UI
             toolbar.Controls.Add(_refreshBtn);
 
             Label colHint = new Label();
-            colHint.Text = "音频控制  ·  智能让路";
+            colHint.Text = "后台音量  ·  智能让路";
             colHint.Font = Theme.FontSmall;
             colHint.ForeColor = Theme.TextDim;
             colHint.AutoSize = true;
@@ -691,7 +691,7 @@ namespace GameMuteHelper.UI
             if (!_monitor.AddRule(procName)) return;
             RebuildCardList();
             UpdateHeaderAndTray();
-            SetFooterMessage("已接管 " + procName + "（默认开启后台静音）");
+            SetFooterMessage("已接管 " + procName + "（默认开启后台降音量）");
         }
 
         private void OnAddExeClicked(object sender, EventArgs e)

@@ -115,7 +115,19 @@ namespace GameMuteHelper.UI.Controls
         {
             if (_editing) return;
             int old = _value;
-            Value = _value + delta;
+            int next;
+            if (delta > 0)
+            {
+                // 对齐步进：1 -> 5 -> 10 -> 15 ...
+                next = ((_value / _step) + 1) * _step;
+            }
+            else
+            {
+                // 对齐步进：15 -> 10 -> 5 -> 1
+                next = ((_value - 1) / _step) * _step;
+                if (next < _min) next = _min;
+            }
+            Value = next;
             if (_value != old && EditCommitted != null) EditCommitted(this, EventArgs.Empty);
         }
 

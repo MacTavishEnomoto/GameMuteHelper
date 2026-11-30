@@ -25,19 +25,16 @@ namespace GameMuteHelper.UI.Controls
         private SpinnerInput _volumeSpinner;
         private PillButton _actionBtn;
         private PillButton _methodBtn;
-        private PillButton _audioBtn;
         private ContextMenuStrip _methodMenu;
-        private ContextMenuStrip _audioMenu;
         private ToolStripMenuItem _autoMinMenuItem;
 
         private bool _autoMinimize = false;
-        private string _audioMode = AudioModes.Mute;
         private int _volumePercent = AudioModes.DefaultVolume;
         private int _dividerX;
         private int _controlsLeft;
 
         public event Action<string, bool, bool> LimitRuleChanged;
-        public event Action<string, bool, string, int> AudioRuleChanged;
+        public event Action<string, bool, int> AudioRuleChanged;
         public event Action<string> RemoveClicked;
         public event Action<string> AddClicked;
 
@@ -56,7 +53,6 @@ namespace GameMuteHelper.UI.Controls
             if (rule != null)
             {
                 _autoMinimize = rule.MinimizeOnBackground;
-                _audioMode = AudioModes.Normalize(rule.AudioMode);
                 _volumePercent = rule.EffectiveVolumePercent;
             }
 
@@ -99,16 +95,6 @@ namespace GameMuteHelper.UI.Controls
             };
             Controls.Add(_muteToggle);
 
-            _audioBtn = new PillButton();
-            _audioBtn.Style = PillStyle.Subtle;
-            _audioBtn.Font = Theme.FontSmall;
-            _audioBtn.CornerRadius = 6;
-            _audioBtn.Size = new Size(Theme.S(76), Theme.S(26));
-            _audioBtn.Text = AudioModes.ShortLabel(_audioMode) + " ▾";
-            _audioBtn.Click += (s, e) => ShowAudioMenu();
-            if (tips != null) tips.SetToolTip(_audioBtn, "点击切换后台音频方式：完全静音或降低到指定百分比");
-            Controls.Add(_audioBtn);
-
             _volumeSpinner = new SpinnerInput();
             _volumeSpinner.Minimum = AudioModes.MinVolumePercent;
             _volumeSpinner.Maximum = AudioModes.MaxVolumePercent;
@@ -116,9 +102,8 @@ namespace GameMuteHelper.UI.Controls
             _volumeSpinner.Suffix = "%";
             _volumeSpinner.Value = _volumePercent;
             _volumeSpinner.Enabled = _muteToggle.Checked;
-            _volumeSpinner.Visible = _audioMode == AudioModes.Attenuate;
             _volumeSpinner.EditCommitted += (s, e) => CommitVolume();
-            if (tips != null) tips.SetToolTip(_volumeSpinner, "后台音量百分比：点击数字直接输入，箭头 ±5");
+            if (tips != null) tips.SetToolTip(_volumeSpinner, "后台音量百分比（1% 即静音）：点击输入，箭头按 1 / 5 / 10 / 15... 步进");
             Controls.Add(_volumeSpinner);
 
             _fpsToggle = new ToggleSwitch();
@@ -172,50 +157,9 @@ namespace GameMuteHelper.UI.Controls
             LayoutChildControls();
         }
 
-        private void ShowAudioMenu()
-        {
-            if (_audioMenu == null)
-            {
-                _audioMenu = new ContextMenuStrip();
-                _audioMenu.Renderer = new LightMenuRenderer();
-                _audioMenu.BackColor = Theme.Surface;
-                _audioMenu.ForeColor = Theme.Text;
-                _audioMenu.Font = Theme.FontSmall;
-                _audioMenu.ShowImageMargin = false;
-
-                ToolStripMenuItem muteItem = new ToolStripMenuItem("完全静音");
-                muteItem.Click += (s, e) => ChangeAudioMode(AudioModes.Mute);
-                _audioMenu.Items.Add(muteItem);
-
-                ToolStripMenuItem attenItem = new ToolStripMenuItem("降低音量（可设百分比）");
-                attenItem.Click += (s, e) => ChangeAudioMode(AudioModes.Attenuate);
-                _audioMenu.Items.Add(attenItem);
-            }
-            _audioMenu.Show(_audioBtn, new Point(0, _audioBtn.Height));
-        }
-
-        private void ChangeAudioMode(string mode)
-        {
-            string m = AudioModes.Normalize(mode);
-            if (m == _audioMode) return;
-
-            _audioMode = m;
-            bool atten = AudioModes.IsAttenuate(_audioMode);
-            if (_audioBtn != null) _audioBtn.Text = AudioModes.ShortLabel(_audioMode) + " ▾";
-            if (_volumeSpinner != null)
-            {
-                _volumeSpinner.Visible = atten;
-                _volumeSpinner.Enabled = _muteToggle != null && _muteToggle.Checked;
-                if (atten) _volumeSpinner.Value = _volumePercent;
-            }
-            LayoutChildControls();
-            Invalidate();
-            NotifyAudioChanged();
-        }
-
         private void CommitVolume()
         {
-            if (_volumeSpinner == null || !_volumeSpinner.Visible) return;
+            if (_volumeSpinner == null) return;
             _volumePercent = AudioModes.ClampVolume(_volumeSpinner.Value);
             NotifyAudioChanged();
         }
@@ -261,7 +205,7 @@ namespace GameMuteHelper.UI.Controls
         {
             if (AudioRuleChanged != null && _muteToggle != null)
             {
-                AudioRuleChanged(ProcessName, _muteToggle.Checked, _audioMode, _volumePercent);
+                AudioRuleChanged(ProcessName, _muteToggle.Checked, _volumePercent);
             }
         }
 
@@ -335,16 +279,10 @@ namespace GameMuteHelper.UI.Controls
                 _dividerX = x;
                 x -= Theme.S(10);
 
-                if (_volumeSpinner != null && _volumeSpinner.Visible)
+                if (_volumeSpinner != null)
                 {
                     x -= _volumeSpinner.Width;
                     _volumeSpinner.Location = new Point(x, (h - _volumeSpinner.Height) / 2);
-                    x -= gap;
-                }
-                if (_audioBtn != null)
-                {
-                    x -= _audioBtn.Width;
-                    _audioBtn.Location = new Point(x, (h - _audioBtn.Height) / 2);
                     x -= gap;
                 }
                 if (_muteToggle != null)
@@ -456,7 +394,6 @@ namespace GameMuteHelper.UI.Controls
             if (disposing)
             {
                 if (_methodMenu != null) { _methodMenu.Dispose(); _methodMenu = null; }
-                if (_audioMenu != null) { _audioMenu.Dispose(); _audioMenu = null; }
             }
             base.Dispose(disposing);
         }

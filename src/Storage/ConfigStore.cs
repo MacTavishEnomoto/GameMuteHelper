@@ -119,8 +119,12 @@ namespace GameMuteHelper.Storage
                 AppRule r = data.Apps[i];
                 r.Method = LimitMethods.Normalize(r.Method);
                 r.Fps = LimitMethods.Clamp(r.Fps);
-                r.AudioMode = AudioModes.Normalize(r.AudioMode);
-                r.AudioVolume = AudioModes.ClampVolume(r.AudioVolume.HasValue ? r.AudioVolume.Value : AudioModes.DefaultVolume);
+                // 旧配置里的完全静音自动迁移为 1% 音量
+                bool wasLegacyMute = string.Equals(r.AudioMode, "mute", StringComparison.OrdinalIgnoreCase);
+                r.AudioMode = AudioModes.Attenuate;
+                r.AudioVolume = wasLegacyMute
+                    ? AudioModes.MinVolumePercent
+                    : AudioModes.ClampVolume(r.AudioVolume.HasValue ? r.AudioVolume.Value : AudioModes.DefaultVolume);
                 if (!r.AutoMinimize.HasValue) r.AutoMinimize = false;
             }
         }
