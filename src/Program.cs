@@ -11,8 +11,8 @@ using GameMuteHelper.Win32;
 [assembly: System.Reflection.AssemblyTitle("GameMuteHelper")]
 [assembly: System.Reflection.AssemblyDescription("后台失焦自动静音/降音量与双开智能让路助手")]
 [assembly: System.Reflection.AssemblyProduct("GameMuteHelper")]
-[assembly: System.Reflection.AssemblyVersion("4.1.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("4.1.1.0")]
+[assembly: System.Reflection.AssemblyVersion("4.1.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("4.1.2.0")]
 
 namespace GameMuteHelper
 {
@@ -80,7 +80,7 @@ namespace GameMuteHelper
 
                 bool debugPriv = ProcessPrivileges.EnableDebugPrivilege();
                 AppLogger.Init();
-                AppLogger.Log(string.Format("Starting GameMuteHelper v4.1.1 (Admin={0}, Background={1}, 64Bit={2}, SeDebug={3})",
+                AppLogger.Log(string.Format("Starting GameMuteHelper v4.1.2 (Admin={0}, Background={1}, 64Bit={2}, SeDebug={3})",
                     IsAdministrator(), background, Environment.Is64BitProcess, debugPriv));
 
                 MainForm form = new MainForm(showEvent, background, IsAdministrator());
