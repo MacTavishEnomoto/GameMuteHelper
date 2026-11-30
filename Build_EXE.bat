@@ -19,6 +19,7 @@ if exist "%CSC64%" (
 
 echo Compiling GameMuteHelper.exe (%PLAT%) via Windows built-in csc.exe ...
 "%CSC%" /nologo /target:winexe /optimize+ /platform:%PLAT% /utf8output /warn:4 ^
+    /win32icon:"%DIR%app.ico" ^
     /win32manifest:"%DIR%app.manifest" ^
     /out:"%DIR%GameMuteHelper.exe" ^
     /reference:System.dll ^

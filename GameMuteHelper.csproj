@@ -7,6 +7,7 @@
     <RootNamespace>GameMuteHelper</RootNamespace>
     <AssemblyName>GameMuteHelper</AssemblyName>
     <TargetFrameworkVersion>v4.7.2</TargetFrameworkVersion>
+    <ApplicationIcon>app.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <Optimize>true</Optimize>
     <OutputPath>.\</OutputPath>
