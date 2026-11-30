@@ -6,35 +6,19 @@ namespace GameMuteHelper.Models
 {
     internal static class LimitMethods
     {
-        public const string Cpu = "cpu";
-        public const string Suspend = "suspend";
+        public const string Smart = "smart";
+        public const int DefaultBudgetPercent = 15;
 
         public static string Normalize(string m)
         {
-            if (string.Equals(m, Cpu, StringComparison.OrdinalIgnoreCase)) return Cpu;
-            if (string.Equals(m, Suspend, StringComparison.OrdinalIgnoreCase)) return Suspend;
-            return Cpu;
+            return Smart;
         }
 
-        public static bool IsCpu(string m) { return Normalize(m) == Cpu; }
-        public static bool IsSuspend(string m) { return Normalize(m) == Suspend; }
-
-        public static int Clamp(string m, int v)
+        public static int Clamp(int v)
         {
-            int max = IsCpu(m) ? 100 : 240;
             if (v < 1) v = 1;
-            if (v > max) v = max;
+            if (v > 100) v = 100;
             return v;
-        }
-
-        public static string ShortLabel(string m)
-        {
-            return IsSuspend(m) ? "挂起" : "CPU";
-        }
-
-        public static string DisplayValue(string m, int v)
-        {
-            return IsCpu(m) ? v + "%" : v.ToString();
         }
     }
 
@@ -78,25 +62,25 @@ namespace GameMuteHelper.Models
         [DataMember] public bool Mute { get; set; }
         [DataMember] public bool LimitFps { get; set; }
         [DataMember] public int Fps { get; set; }
-        [DataMember(EmitDefaultValue = false)] public bool? SuspendFallbackCpu { get; set; }
+        [DataMember(EmitDefaultValue = false)] public bool? AutoMinimize { get; set; }
         [DataMember(EmitDefaultValue = false)] public string AudioMode { get; set; }
         [DataMember(EmitDefaultValue = false)] public int? AudioVolume { get; set; }
 
         public AppRule()
         {
             Name = "";
-            Method = LimitMethods.Cpu;
+            Method = LimitMethods.Smart;
             Mute = true;
             LimitFps = false;
-            Fps = 5;
-            SuspendFallbackCpu = true;
+            Fps = LimitMethods.DefaultBudgetPercent;
+            AutoMinimize = false;
             AudioMode = AudioModes.Mute;
             AudioVolume = AudioModes.DefaultVolume;
         }
 
-        public bool FallbackToCpu
+        public bool MinimizeOnBackground
         {
-            get { return !SuspendFallbackCpu.HasValue || SuspendFallbackCpu.Value; }
+            get { return AutoMinimize.HasValue && AutoMinimize.Value; }
         }
 
         public int EffectiveVolumePercent
@@ -120,7 +104,7 @@ namespace GameMuteHelper.Models
 
         public ConfigData()
         {
-            Version = "4.0";
+            Version = "4.1";
             DebounceMs = 500;
             FadeMs = 500;
             Apps = new List<AppRule>();

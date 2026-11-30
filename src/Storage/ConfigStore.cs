@@ -118,10 +118,10 @@ namespace GameMuteHelper.Storage
             {
                 AppRule r = data.Apps[i];
                 r.Method = LimitMethods.Normalize(r.Method);
-                r.Fps = LimitMethods.Clamp(r.Method, r.Fps);
+                r.Fps = LimitMethods.Clamp(r.Fps);
                 r.AudioMode = AudioModes.Normalize(r.AudioMode);
                 r.AudioVolume = AudioModes.ClampVolume(r.AudioVolume.HasValue ? r.AudioVolume.Value : AudioModes.DefaultVolume);
-                if (!r.SuspendFallbackCpu.HasValue) r.SuspendFallbackCpu = true;
+                if (!r.AutoMinimize.HasValue) r.AutoMinimize = false;
             }
         }
     }

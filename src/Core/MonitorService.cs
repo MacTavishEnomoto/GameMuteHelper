@@ -8,15 +8,12 @@ using GameMuteHelper.Win32;
 
 namespace GameMuteHelper.Core
 {
-    // 与 UI 完全解耦的监控协调器：负责配置规则管理、进程/音频对账、CPU/挂起限流调度
+    // 与 UI 完全解耦的监控协调器：负责规则管理、进程/音频自愈对账、双开智能让路调度
     internal sealed class MonitorService
     {
         private readonly AudioController _audio = new AudioController();
         private readonly Dictionary<string, AppRule> _rules =
             new Dictionary<string, AppRule>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<int, int> _cpuApplied = new Dictionary<int, int>();
-        private readonly HashSet<string> _suspendWarned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        private readonly HashSet<string> _fallbackFromSuspend = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, DateTime> _inactiveSince =
             new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, AppStatusBadge> _liveState =
@@ -35,12 +32,7 @@ namespace GameMuteHelper.Core
 
         public bool IsThrottling
         {
-            get
-            {
-                return _audio.HasActiveInterventions
-                    || _cpuApplied.Count > 0
-                    || ProcessSuspender.HasActiveWorkers();
-            }
+            get { return _audio.HasActiveInterventions || PerformanceGovernor.HasBackgroundThrottled(); }
         }
 
         public MonitorService()
@@ -91,7 +83,7 @@ namespace GameMuteHelper.Core
         public bool AddRule(string procName)
         {
             if (string.IsNullOrEmpty(procName) || _rules.ContainsKey(procName)) return false;
-            _rules[procName] = new AppRule { Name = procName, Mute = true, LimitFps = false, Fps = 5 };
+            _rules[procName] = new AppRule { Name = procName, Mute = true, LimitFps = false, Fps = LimitMethods.DefaultBudgetPercent };
             SaveConfig();
             return true;
         }
@@ -130,34 +122,26 @@ namespace GameMuteHelper.Core
             Emit(string.Format("已更新 {0}：{1}", procName, audioOn ? modeText : "音频干预关闭"));
         }
 
-        public void UpdateLimitRule(string procName, bool limitFps, int value, string method, bool suspendFallbackCpu)
+        public void UpdateLimitRule(string procName, bool enabled, bool autoMinimize)
         {
             AppRule r;
             if (!_rules.TryGetValue(procName, out r)) return;
 
-            string newMethod = LimitMethods.Normalize(method);
-            bool methodChanged = !newMethod.Equals(LimitMethods.Normalize(r.Method), StringComparison.OrdinalIgnoreCase);
-            bool fallbackChanged = r.FallbackToCpu != suspendFallbackCpu;
+            r.Method = LimitMethods.Smart;
+            r.LimitFps = enabled;
+            r.AutoMinimize = autoMinimize;
 
-            r.Method = newMethod;
-            r.Fps = LimitMethods.Clamp(newMethod, value);
-            r.LimitFps = limitFps;
-            r.SuspendFallbackCpu = suspendFallbackCpu;
-
-            if (methodChanged || fallbackChanged) _fallbackFromSuspend.Remove(procName);
-            if (methodChanged || !r.LimitFps) RestoreLimitsForProcess(procName);
+            if (!r.LimitFps) RestoreLimitsForProcess(procName);
 
             SaveConfig();
             if (!r.LimitFps)
             {
-                Emit(string.Format("已关闭 {0} 后台限帧", procName));
+                Emit(string.Format("已关闭 {0} 智能让路", procName));
             }
             else
             {
-                Emit(string.Format("已更新 {0} 限帧（{1} {2}{3}）", procName,
-                    LimitMethods.ShortLabel(r.Method),
-                    LimitMethods.DisplayValue(r.Method, r.Fps),
-                    newMethod == LimitMethods.Suspend ? (suspendFallbackCpu ? " · 失败回退CPU" : " · 不回退") : ""));
+                Emit(string.Format("已开启 {0} 智能让路（最低单核+EcoQoS{1} / 前台加速）",
+                    procName, autoMinimize ? " · 自动最小化" : ""));
             }
         }
 
@@ -182,10 +166,10 @@ namespace GameMuteHelper.Core
             if (paused)
             {
                 _audio.RestoreAllImmediate(false);
-                RestoreAllLimits();
+                PerformanceGovernor.RestoreAll();
                 _inactiveSince.Clear();
                 _liveState.Clear();
-                Emit("已暂停监控，并恢复所有音量与限速");
+                Emit("已暂停监控，并恢复所有音量与性能调度");
             }
             else
             {
@@ -196,7 +180,7 @@ namespace GameMuteHelper.Core
         public void RestoreAllForShutdown()
         {
             _audio.RestoreAllImmediate(true);
-            RestoreAllLimits();
+            PerformanceGovernor.RestoreAll();
         }
 
         public void StepFades()
@@ -259,7 +243,7 @@ namespace GameMuteHelper.Core
                     _liveState[name] = new AppStatusBadge("未运行", AppStatusTone.Neutral);
                 }
                 _audio.RestoreAllImmediate(true);
-                RestoreAllLimits();
+                PerformanceGovernor.RestoreAll();
                 return;
             }
 
@@ -294,13 +278,10 @@ namespace GameMuteHelper.Core
                 if (!procsByName.TryGetValue(name, out pids))
                 {
                     _inactiveSince.Remove(name);
-                    _fallbackFromSuspend.Remove(name);
-                    _suspendWarned.Remove(name);
                     _liveState[name] = new AppStatusBadge("未运行", AppStatusTone.Neutral);
                     continue;
                 }
 
-                // 判定是否在前台（窗口最小化或切到桌面/启动器均视为后台）
                 bool active = false;
                 if (fgPid > 0)
                 {
@@ -331,7 +312,6 @@ namespace GameMuteHelper.Core
                     shouldTrigger = (now - since).TotalMilliseconds >= _config.DebounceMs;
                 }
 
-                // 收集目标进程及其同应用子/兄弟进程的音频会话（兼容窗口进程与音频进程分离）
                 List<AudioSessionInfo> appSessions = CollectAppSessions(pids, byPid);
                 bool mutedNow = false;
                 int attNowPct = 0;
@@ -352,23 +332,36 @@ namespace GameMuteHelper.Core
                     }
                 }
 
-                int appliedCpu, appliedSuspend;
-                bool suspendFailed, fallbackActive;
-                EnforceResourceLimits(name, rule, pids, shouldTrigger,
-                    out appliedCpu, out appliedSuspend, out suspendFailed, out fallbackActive);
+                bool appliedSmart = false;
+                bool foregroundBoosted = false;
+                if (rule.LimitFps)
+                {
+                    if (active)
+                    {
+                        for (int i = 0; i < pids.Count; i++)
+                        {
+                            if (PerformanceGovernor.ApplyForegroundBoost(pids[i])) foregroundBoosted = true;
+                        }
+                    }
+                    else if (shouldTrigger)
+                    {
+                        for (int i = 0; i < pids.Count; i++)
+                        {
+                            if (PerformanceGovernor.ApplyBackground(pids[i], rule.MinimizeOnBackground))
+                                appliedSmart = true;
+                        }
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < pids.Count; i++) PerformanceGovernor.RestorePid(pids[i]);
+                }
 
-                _liveState[name] = BuildBadge(active, mutedNow, attNowPct, appliedCpu, appliedSuspend, suspendFailed, fallbackActive);
+                _liveState[name] = BuildBadge(active, foregroundBoosted, mutedNow, attNowPct, appliedSmart);
             }
 
             _audio.CleanupExpired(aliveSessionIds, livePids, now);
-            CpuQuotaLimiter.Cleanup(livePids);
-            ProcessSuspender.Cleanup(livePids);
-
-            if (_cpuApplied.Count > 0)
-            {
-                List<int> dead = _cpuApplied.Keys.Where(k => !livePids.Contains(k)).ToList();
-                for (int i = 0; i < dead.Count; i++) _cpuApplied.Remove(dead[i]);
-            }
+            PerformanceGovernor.Cleanup(livePids);
         }
 
         private List<AudioSessionInfo> CollectAppSessions(List<int> pids, Dictionary<int, List<AudioSessionInfo>> byPid)
@@ -376,7 +369,6 @@ namespace GameMuteHelper.Core
             List<AudioSessionInfo> result = new List<AudioSessionInfo>();
             HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            // 1. 直接匹配 PID
             for (int i = 0; i < pids.Count; i++)
             {
                 List<AudioSessionInfo> list;
@@ -387,7 +379,6 @@ namespace GameMuteHelper.Core
                 }
             }
 
-            // 2. 亲缘匹配：同一应用家族的音频子进程（如用户接管了 MuMuPlayer 而声音在 MuMuNxDevice）
             foreach (KeyValuePair<int, List<AudioSessionInfo>> kv in byPid)
             {
                 int audioPid = kv.Key;
@@ -406,141 +397,15 @@ namespace GameMuteHelper.Core
             return result;
         }
 
-        private void EnforceResourceLimits(string name, AppRule rule, List<int> pids, bool shouldTrigger,
-            out int appliedCpu, out int appliedSuspend, out bool suspendFailed, out bool fallbackActive)
+        private static AppStatusBadge BuildBadge(bool active, bool foregroundBoosted, bool mutedNow, int attNowPct, bool appliedSmart)
         {
-            appliedCpu = 0;
-            appliedSuspend = 0;
-            suspendFailed = false;
-            fallbackActive = false;
-
-            string method = LimitMethods.Normalize(rule.Method);
-            if (rule.LimitFps && method == LimitMethods.Suspend && _fallbackFromSuspend.Contains(name))
-            {
-                fallbackActive = true;
-                method = LimitMethods.Cpu;
-            }
-
-            if (rule.LimitFps && method == LimitMethods.Cpu)
-            {
-                for (int i = 0; i < pids.Count; i++) ProcessSuspender.Stop(pids[i]);
-                int pct = LimitMethods.Clamp(LimitMethods.Cpu, rule.Fps);
-                if (shouldTrigger)
-                {
-                    bool anyApplied = false;
-                    bool changed = false;
-                    for (int i = 0; i < pids.Count; i++)
-                    {
-                        int cur;
-                        if (_cpuApplied.TryGetValue(pids[i], out cur) && cur == pct)
-                        {
-                            anyApplied = true;
-                            continue;
-                        }
-                        if (CpuQuotaLimiter.SetRate(pids[i], pct))
-                        {
-                            _cpuApplied[pids[i]] = pct;
-                            anyApplied = true;
-                            changed = true;
-                        }
-                    }
-                    if (anyApplied) appliedCpu = pct;
-                    if (changed)
-                    {
-                        Emit(fallbackActive
-                            ? string.Format("{0} 挂起被拒 · 已回退 CPU 配额 {1}%", name, pct)
-                            : string.Format("{0} 切至后台 · CPU 配额 {1}%", name, pct));
-                    }
-                }
-                else
-                {
-                    for (int i = 0; i < pids.Count; i++) RestoreQuotaForPid(pids[i]);
-                }
-            }
-            else if (rule.LimitFps && method == LimitMethods.Suspend)
-            {
-                for (int i = 0; i < pids.Count; i++) RestoreQuotaForPid(pids[i]);
-                int suspendFps = LimitMethods.Clamp(LimitMethods.Suspend, rule.Fps);
-                if (shouldTrigger)
-                {
-                    int started = 0;
-                    for (int i = 0; i < pids.Count; i++)
-                    {
-                        bool changed;
-                        if (ProcessSuspender.Start(pids[i], suspendFps, out changed))
-                        {
-                            started++;
-                            if (changed) Emit(string.Format("{0} 切至后台 · 挂起循环 {1} 次/秒", name, suspendFps));
-                        }
-                    }
-
-                    bool anyFailed = false;
-                    for (int i = 0; i < pids.Count; i++)
-                    {
-                        if (ProcessSuspender.HasFailed(pids[i])) anyFailed = true;
-                    }
-
-                    if (started > 0 && !anyFailed)
-                    {
-                        appliedSuspend = suspendFps;
-                        _suspendWarned.Remove(name);
-                    }
-                    else
-                    {
-                        suspendFailed = true;
-                        if (rule.FallbackToCpu)
-                        {
-                            _fallbackFromSuspend.Add(name);
-                            for (int i = 0; i < pids.Count; i++) ProcessSuspender.Stop(pids[i]);
-                            Emit(name + " 挂起失败：进程受保护，已自动改用 CPU 配额");
-                            AppLogger.Log("Suspend fallback to CPU for " + name, "WARN");
-                        }
-                        else if (_suspendWarned.Add(name))
-                        {
-                            Emit(name + " 挂起失败：进程可能受反作弊保护（自动回退已关闭）");
-                            AppLogger.Log("Suspend unsupported for " + name + " (fallback disabled)", "WARN");
-                        }
-                    }
-                }
-                else
-                {
-                    for (int i = 0; i < pids.Count; i++) ProcessSuspender.Stop(pids[i]);
-                }
-            }
-            else
-            {
-                for (int i = 0; i < pids.Count; i++)
-                {
-                    RestoreQuotaForPid(pids[i]);
-                    ProcessSuspender.Stop(pids[i]);
-                }
-            }
-        }
-
-        private static AppStatusBadge BuildBadge(bool active, bool mutedNow, int attNowPct,
-            int appliedCpu, int appliedSuspend, bool suspendFailed, bool fallbackActive)
-        {
-            string cpuTag = fallbackActive ? "回退CPU" : "CPU";
-            if (active) return new AppStatusBadge("前台", AppStatusTone.Active);
-            if (attNowPct > 0 && suspendFailed) return new AppStatusBadge(string.Format("降音量{0}%·挂起失败", attNowPct), AppStatusTone.Throttled);
-            if (attNowPct > 0 && appliedSuspend > 0) return new AppStatusBadge(string.Format("降音量{0}%·挂起{1}", attNowPct, appliedSuspend), AppStatusTone.Throttled);
-            if (attNowPct > 0 && appliedCpu > 0) return new AppStatusBadge(string.Format("降音量{0}%·{1}{2}%", attNowPct, cpuTag, appliedCpu), AppStatusTone.Throttled);
+            if (active) return new AppStatusBadge(foregroundBoosted ? "前台加速" : "前台", AppStatusTone.Active);
+            if (attNowPct > 0 && appliedSmart) return new AppStatusBadge(string.Format("降音量{0}%·让路", attNowPct), AppStatusTone.Throttled);
             if (attNowPct > 0) return new AppStatusBadge(string.Format("降音量{0}%", attNowPct), AppStatusTone.Throttled);
-            if (mutedNow && suspendFailed) return new AppStatusBadge("静音·挂起失败", AppStatusTone.Throttled);
-            if (mutedNow && appliedSuspend > 0) return new AppStatusBadge(string.Format("静音·挂起{0}", appliedSuspend), AppStatusTone.Throttled);
-            if (mutedNow && appliedCpu > 0) return new AppStatusBadge(string.Format("静音·{0}{1}%", cpuTag, appliedCpu), AppStatusTone.Throttled);
+            if (mutedNow && appliedSmart) return new AppStatusBadge("静音·让路", AppStatusTone.Throttled);
             if (mutedNow) return new AppStatusBadge("已静音", AppStatusTone.Throttled);
-            if (suspendFailed) return new AppStatusBadge("挂起失败", AppStatusTone.Throttled);
-            if (fallbackActive && appliedCpu == 0) return new AppStatusBadge("回退失败", AppStatusTone.Throttled);
-            if (appliedSuspend > 0) return new AppStatusBadge(string.Format("挂起 {0}", appliedSuspend), AppStatusTone.Throttled);
-            if (appliedCpu > 0) return new AppStatusBadge(string.Format("{0} {1}%", cpuTag, appliedCpu), AppStatusTone.Throttled);
+            if (appliedSmart) return new AppStatusBadge("后台让路", AppStatusTone.Throttled);
             return new AppStatusBadge("后台", AppStatusTone.Neutral);
-        }
-
-        private void RestoreQuotaForPid(int pid)
-        {
-            CpuQuotaLimiter.RestorePid(pid);
-            _cpuApplied.Remove(pid);
         }
 
         private void RestoreLimitsForProcess(string procName)
@@ -550,26 +415,11 @@ namespace GameMuteHelper.Core
                 Process[] ps = Process.GetProcessesByName(procName);
                 for (int i = 0; i < ps.Length; i++)
                 {
-                    try
-                    {
-                        RestoreQuotaForPid(ps[i].Id);
-                        ProcessSuspender.Stop(ps[i].Id);
-                    }
+                    try { PerformanceGovernor.RestorePid(ps[i].Id); }
                     finally { ps[i].Dispose(); }
                 }
             }
             catch { }
-            _suspendWarned.Remove(procName);
-            _fallbackFromSuspend.Remove(procName);
-        }
-
-        private void RestoreAllLimits()
-        {
-            CpuQuotaLimiter.RestoreAll();
-            ProcessSuspender.StopAll();
-            _cpuApplied.Clear();
-            _suspendWarned.Clear();
-            _fallbackFromSuspend.Clear();
         }
     }
 }

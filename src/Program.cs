@@ -9,10 +9,10 @@ using GameMuteHelper.UI;
 using GameMuteHelper.Win32;
 
 [assembly: System.Reflection.AssemblyTitle("GameMuteHelper")]
-[assembly: System.Reflection.AssemblyDescription("后台失焦自动静音/降音量与 CPU 配额限帧助手")]
+[assembly: System.Reflection.AssemblyDescription("后台失焦自动静音/降音量与双开智能让路助手")]
 [assembly: System.Reflection.AssemblyProduct("GameMuteHelper")]
-[assembly: System.Reflection.AssemblyVersion("4.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("4.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("4.1.0.0")]
+[assembly: System.Reflection.AssemblyFileVersion("4.1.0.0")]
 
 namespace GameMuteHelper
 {
@@ -67,23 +67,20 @@ namespace GameMuteHelper
                 AppDomain.CurrentDomain.UnhandledException += delegate(object s, UnhandledExceptionEventArgs ue)
                 {
                     try { AppLogger.Log("Fatal: " + (ue != null && ue.ExceptionObject != null ? ue.ExceptionObject.ToString() : "?"), "ERROR"); } catch { }
-                    try { ProcessSuspender.StopAll(); } catch { }
-                    try { CpuQuotaLimiter.RestoreAll(); } catch { }
+                    try { PerformanceGovernor.RestoreAll(); } catch { }
                 };
                 Application.ThreadException += delegate(object s, ThreadExceptionEventArgs te)
                 {
                     try { AppLogger.Log("UI error: " + (te != null && te.Exception != null ? te.Exception.ToString() : "?"), "ERROR"); } catch { }
-                    try { ProcessSuspender.StopAll(); } catch { }
                 };
                 AppDomain.CurrentDomain.ProcessExit += delegate
                 {
-                    try { ProcessSuspender.StopAll(); } catch { }
-                    try { CpuQuotaLimiter.RestoreAll(); } catch { }
+                    try { PerformanceGovernor.RestoreAll(); } catch { }
                 };
 
                 bool debugPriv = ProcessPrivileges.EnableDebugPrivilege();
                 AppLogger.Init();
-                AppLogger.Log(string.Format("Starting GameMuteHelper v4.0 (Admin={0}, Background={1}, 64Bit={2}, SeDebug={3})",
+                AppLogger.Log(string.Format("Starting GameMuteHelper v4.1 (Admin={0}, Background={1}, 64Bit={2}, SeDebug={3})",
                     IsAdministrator(), background, Environment.Is64BitProcess, debugPriv));
 
                 MainForm form = new MainForm(showEvent, background, IsAdministrator());

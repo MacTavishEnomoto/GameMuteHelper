@@ -229,7 +229,7 @@ namespace GameMuteHelper.UI
             toolbar.Controls.Add(_refreshBtn);
 
             Label colHint = new Label();
-            colHint.Text = "音频控制  ·  后台限帧";
+            colHint.Text = "音频控制  ·  智能让路";
             colHint.Font = Theme.FontSmall;
             colHint.ForeColor = Theme.TextDim;
             colHint.AutoSize = true;

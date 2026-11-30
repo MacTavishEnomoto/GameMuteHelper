@@ -19,28 +19,24 @@ namespace GameMuteHelper.UI.Controls
         private Color _statusBg;
         private Image _appIcon;
         private bool _hovered;
-        private ToolTip _tips;
 
         private ToggleSwitch _muteToggle;
         private ToggleSwitch _fpsToggle;
-        private SpinnerInput _fpsSpinner;
         private SpinnerInput _volumeSpinner;
         private PillButton _actionBtn;
         private PillButton _methodBtn;
         private PillButton _audioBtn;
         private ContextMenuStrip _methodMenu;
         private ContextMenuStrip _audioMenu;
-        private ToolStripMenuItem _fallbackMenuItem;
+        private ToolStripMenuItem _autoMinMenuItem;
 
-        private string _method = LimitMethods.Cpu;
-        private int _value = 5;
-        private bool _suspendFallbackCpu = true;
+        private bool _autoMinimize = false;
         private string _audioMode = AudioModes.Mute;
         private int _volumePercent = AudioModes.DefaultVolume;
         private int _dividerX;
         private int _controlsLeft;
 
-        public event Action<string, bool, int, string, bool> LimitRuleChanged;
+        public event Action<string, bool, bool> LimitRuleChanged;
         public event Action<string, bool, string, int> AudioRuleChanged;
         public event Action<string> RemoveClicked;
         public event Action<string> AddClicked;
@@ -53,15 +49,13 @@ namespace GameMuteHelper.UI.Controls
             _appIcon = icon;
             IsManagedView = isManagedView;
             IsAlreadyManaged = alreadyManaged;
-            _tips = tips;
             _statusText = "—";
             _statusFg = Theme.TextMuted;
             _statusBg = Theme.InputBg;
 
             if (rule != null)
             {
-                _method = LimitMethods.Normalize(rule.Method);
-                _suspendFallbackCpu = rule.FallbackToCpu;
+                _autoMinimize = rule.MinimizeOnBackground;
                 _audioMode = AudioModes.Normalize(rule.AudioMode);
                 _volumePercent = rule.EffectiveVolumePercent;
             }
@@ -131,32 +125,19 @@ namespace GameMuteHelper.UI.Controls
             _fpsToggle.Checked = rule.LimitFps;
             _fpsToggle.CheckedChanged += (s, e) =>
             {
-                if (_fpsSpinner != null) _fpsSpinner.Enabled = _fpsToggle.Checked;
                 Invalidate();
                 NotifyLimitChanged();
             };
             Controls.Add(_fpsToggle);
 
-            _fpsSpinner = new SpinnerInput();
-            _value = LimitMethods.Clamp(_method, rule.Fps);
-            _fpsSpinner.Minimum = 1;
-            _fpsSpinner.Maximum = LimitMethods.IsCpu(_method) ? 100 : 240;
-            _fpsSpinner.Step = 5;
-            _fpsSpinner.Suffix = LimitMethods.IsCpu(_method) ? "%" : "";
-            _fpsSpinner.Value = _value;
-            _fpsSpinner.Enabled = _fpsToggle.Checked;
-            _fpsSpinner.EditCommitted += (s, e) => CommitValue();
-            if (tips != null) tips.SetToolTip(_fpsSpinner, ValueTooltip(_method) + "；点击数字直接输入，箭头 ±5");
-            Controls.Add(_fpsSpinner);
-
             _methodBtn = new PillButton();
             _methodBtn.Style = PillStyle.Subtle;
             _methodBtn.Font = Theme.FontSmall;
             _methodBtn.CornerRadius = 6;
-            _methodBtn.Size = new Size(Theme.S(56), Theme.S(26));
-            _methodBtn.Text = LimitMethods.ShortLabel(_method) + " ▾";
+            _methodBtn.Size = new Size(Theme.S(60), Theme.S(26));
+            _methodBtn.Text = "让路 ▾";
             _methodBtn.Click += (s, e) => ShowMethodMenu();
-            if (tips != null) tips.SetToolTip(_methodBtn, "点击切换该应用的限帧方式");
+            if (tips != null) tips.SetToolTip(_methodBtn, "智能让路：后台默认最低单核 + EcoQoS，前台满血加速；点击可开关后台自动最小化");
             Controls.Add(_methodBtn);
 
             _actionBtn = new PillButton();
@@ -189,13 +170,6 @@ namespace GameMuteHelper.UI.Controls
             }
             Controls.Add(_actionBtn);
             LayoutChildControls();
-        }
-
-        private static string ValueTooltip(string method)
-        {
-            return LimitMethods.IsSuspend(method)
-                ? "挂起进程：后台按每秒次数周期性挂起/放行（实验性）"
-                : "CPU 配额：后台限制 CPU 占用百分比（不保证帧率）";
         }
 
         private void ShowAudioMenu()
@@ -257,62 +231,29 @@ namespace GameMuteHelper.UI.Controls
                 _methodMenu.Font = Theme.FontSmall;
                 _methodMenu.ShowImageMargin = false;
 
-                ToolStripMenuItem cpu = new ToolStripMenuItem("CPU 配额（按百分比）");
-                cpu.Click += (s, e) => ChangeMethod(LimitMethods.Cpu);
-                _methodMenu.Items.Add(cpu);
-
-                ToolStripMenuItem suspend = new ToolStripMenuItem("挂起进程（实验性，可能卡顿/声音异常）");
-                suspend.Click += (s, e) => ChangeMethod(LimitMethods.Suspend);
-                _methodMenu.Items.Add(suspend);
+                ToolStripMenuItem desc = new ToolStripMenuItem("智能让路：后台最低单核+EcoQoS / 前台加速");
+                desc.Enabled = false;
+                _methodMenu.Items.Add(desc);
 
                 _methodMenu.Items.Add(new ToolStripSeparator());
-                _fallbackMenuItem = new ToolStripMenuItem("挂起失败时自动改用 CPU 配额");
-                _fallbackMenuItem.Click += (s, e) =>
+                _autoMinMenuItem = new ToolStripMenuItem("后台自动最小化（大幅降显卡占用）");
+                _autoMinMenuItem.Click += (s, e) =>
                 {
-                    _suspendFallbackCpu = !_suspendFallbackCpu;
-                    _fallbackMenuItem.Checked = _suspendFallbackCpu;
+                    _autoMinimize = !_autoMinimize;
+                    _autoMinMenuItem.Checked = _autoMinimize;
                     NotifyLimitChanged();
                 };
-                _methodMenu.Items.Add(_fallbackMenuItem);
+                _methodMenu.Items.Add(_autoMinMenuItem);
             }
-            if (_fallbackMenuItem != null) _fallbackMenuItem.Checked = _suspendFallbackCpu;
+            if (_autoMinMenuItem != null) _autoMinMenuItem.Checked = _autoMinimize;
             _methodMenu.Show(_methodBtn, new Point(0, _methodBtn.Height));
-        }
-
-        private void ChangeMethod(string method)
-        {
-            string m = LimitMethods.Normalize(method);
-            if (m == _method) return;
-
-            _method = m;
-            _value = LimitMethods.Clamp(_method, _value);
-            if (_methodBtn != null) _methodBtn.Text = LimitMethods.ShortLabel(_method) + " ▾";
-            if (_fpsSpinner != null)
-            {
-                _fpsSpinner.Maximum = LimitMethods.IsCpu(m) ? 100 : 240;
-                _fpsSpinner.Suffix = LimitMethods.IsCpu(m) ? "%" : "";
-                _fpsSpinner.Value = _value;
-                _fpsSpinner.Enabled = _fpsToggle != null && _fpsToggle.Checked;
-                if (_tips != null) _tips.SetToolTip(_fpsSpinner, ValueTooltip(_method) + "；点击数字直接输入，箭头 ±5");
-            }
-            Invalidate();
-            NotifyLimitChanged();
-        }
-
-        private void CommitValue()
-        {
-            if (_fpsSpinner == null) return;
-            _value = LimitMethods.Clamp(_method, _fpsSpinner.Value);
-            _fpsSpinner.Value = _value;
-            NotifyLimitChanged();
         }
 
         private void NotifyLimitChanged()
         {
             if (LimitRuleChanged != null && _fpsToggle != null)
             {
-                int val = _fpsSpinner == null ? 5 : LimitMethods.Clamp(_method, _fpsSpinner.Value);
-                LimitRuleChanged(ProcessName, _fpsToggle.Checked, val, _method, _suspendFallbackCpu);
+                LimitRuleChanged(ProcessName, _fpsToggle.Checked, _autoMinimize);
             }
         }
 
@@ -378,12 +319,6 @@ namespace GameMuteHelper.UI.Controls
                     x -= Theme.S(10);
                 }
 
-                if (_fpsSpinner != null)
-                {
-                    x -= _fpsSpinner.Width;
-                    _fpsSpinner.Location = new Point(x, (h - _fpsSpinner.Height) / 2);
-                    x -= gap;
-                }
                 if (_methodBtn != null)
                 {
                     x -= _methodBtn.Width;
