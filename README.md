@@ -71,9 +71,16 @@ Windows 后台省资源小工具：选定的游戏或程序**切到后台后自�
 ## 目录结构
 
 ```
-GameMuteHelper.cs    主程序（单文件 C#）
-Build_EXE.bat        调用系统 csc.exe 编译
-app.manifest         DPI 感知与 UAC 配置
-GameMuteHelper.exe   预编译版本（也发布在 Releases）
+src/
+  Program.cs                     入口、UAC 提权、单实例与异常兜底
+  Models/                        配置规则与运行时数据模型
+  Storage/                       线程安全日志与原子配置读写
+  Win32/                         Win32 P/Invoke、特权、进程亲缘、开机自启
+  Core/                          Core Audio 引擎、声明式自愈音频控制、CPU/挂起限流、监控服务
+  UI/                            扁平简约主题、自定义控件与主窗口
+GameMuteHelper.csproj            标准 C# 项目文件
+Build_EXE.bat                    调用系统 csc.exe 编译全部 src/*.cs
+app.manifest                     DPI 感知与 UAC 配置
+GameMuteHelper.exe               预编译版本（也发布在 Releases）
 README.md
 ```
