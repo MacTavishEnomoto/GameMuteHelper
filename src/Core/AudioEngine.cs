@@ -2,11 +2,17 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using GameMuteHelper.Models;
+using GameMuteHelper.Storage;
 
 namespace GameMuteHelper.Core
 {
+    // Windows Core Audio COM 封装：
+    // 仅由 MonitorEngine 的单一专用 MTA 线程调用（内部仍加锁兜底），彻底消除跨线程释放 RCW 导致的静默失效；
+    // 按 DeviceId 精准定位目标音频端点，并跳过已过期会话（AudioSessionStateExpired）。
     internal static class AudioEngine
     {
+        private const int AudioSessionStateExpired = 2;
+
         [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
         private class MMDeviceEnumeratorComObject { }
 
@@ -97,6 +103,17 @@ namespace GameMuteHelper.Core
             [PreserveSig] int GetMute(out bool mute);
         }
 
+        private static readonly object ComSync = new object();
+        private static DateTime _lastErrorLogUtc = DateTime.MinValue;
+
+        private static void LogComErrorThrottled(string context, string detail)
+        {
+            DateTime now = DateTime.UtcNow;
+            if ((now - _lastErrorLogUtc).TotalSeconds < 5.0) return;
+            _lastErrorLogUtc = now;
+            AppLogger.Log("AudioEngine " + context + ": " + detail, "WARN");
+        }
+
         private static void SafeRelease(object comObj)
         {
             if (comObj != null && Marshal.IsComObject(comObj))
@@ -111,23 +128,29 @@ namespace GameMuteHelper.Core
             IAudioSessionEnumerator se = null;
             try
             {
+                string devId = "";
+                device.GetId(out devId);
+
                 object obj;
                 Guid iid = typeof(IAudioSessionManager2).GUID;
-                if (device.Activate(ref iid, 0x17, IntPtr.Zero, out obj) != 0 || obj == null) return;
+                int hr = device.Activate(ref iid, 0x17, IntPtr.Zero, out obj);
+                if (hr != 0 || obj == null) return;
                 mgr = obj as IAudioSessionManager2;
                 if (mgr == null) return;
                 if (mgr.GetSessionEnumerator(out se) != 0 || se == null) return;
 
                 int count;
-                se.GetCount(out count);
+                if (se.GetCount(out count) != 0) return;
+
                 for (int i = 0; i < count; i++)
                 {
                     IAudioSessionControl ctl = null;
                     try
                     {
                         if (se.GetSession(i, out ctl) != 0 || ctl == null) continue;
-                        int state;
-                        if (ctl.GetState(out state) == 0 && state == 2) continue; // Skip expired
+                        int state = 0;
+                        if (ctl.GetState(out state) == 0 && state == AudioSessionStateExpired) continue;
+
                         IAudioSessionControl2 c2 = ctl as IAudioSessionControl2;
                         uint pid = 0;
                         string inst = "";
@@ -136,6 +159,8 @@ namespace GameMuteHelper.Core
                             c2.GetProcessId(out pid);
                             c2.GetSessionInstanceIdentifier(out inst);
                         }
+                        if (string.IsNullOrEmpty(inst)) continue;
+
                         ISimpleAudioVolume vol = ctl as ISimpleAudioVolume;
                         bool muted = false;
                         float volume = 1f;
@@ -144,10 +169,13 @@ namespace GameMuteHelper.Core
                             vol.GetMute(out muted);
                             vol.GetMasterVolume(out volume);
                         }
+
                         result.Add(new AudioSessionInfo
                         {
+                            DeviceId = devId ?? "",
+                            InstanceId = inst,
                             Pid = pid,
-                            InstanceId = inst ?? "",
+                            State = state,
                             Muted = muted,
                             Volume = volume
                         });
@@ -155,7 +183,10 @@ namespace GameMuteHelper.Core
                     finally { SafeRelease(ctl); }
                 }
             }
-            catch { }
+            catch (Exception ex)
+            {
+                LogComErrorThrottled("CollectDeviceSessions", ex.Message);
+            }
             finally
             {
                 SafeRelease(se);
@@ -166,64 +197,74 @@ namespace GameMuteHelper.Core
         public static List<AudioSessionInfo> GetSessions()
         {
             List<AudioSessionInfo> result = new List<AudioSessionInfo>();
-            IMMDeviceEnumerator enumerator = null;
-            IMMDeviceCollection collection = null;
-            try
+            lock (ComSync)
             {
-                enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
-                if (enumerator.EnumAudioEndpoints(0, 1, out collection) == 0 && collection != null)
-                {
-                    uint devCount;
-                    if (collection.GetCount(out devCount) == 0 && devCount > 0)
-                    {
-                        for (uint d = 0; d < devCount; d++)
-                        {
-                            IMMDevice device = null;
-                            try
-                            {
-                                if (collection.Item(d, out device) == 0 && device != null)
-                                    CollectDeviceSessions(device, result);
-                            }
-                            finally { SafeRelease(device); }
-                        }
-                        return result;
-                    }
-                }
-
-                IMMDevice defDevice = null;
+                IMMDeviceEnumerator enumerator = null;
+                IMMDeviceCollection collection = null;
                 try
                 {
-                    if (enumerator.GetDefaultAudioEndpoint(0, 1, out defDevice) == 0 && defDevice != null)
-                        CollectDeviceSessions(defDevice, result);
+                    enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
+                    if (enumerator.EnumAudioEndpoints(0, 1, out collection) == 0 && collection != null)
+                    {
+                        uint devCount;
+                        if (collection.GetCount(out devCount) == 0 && devCount > 0)
+                        {
+                            for (uint d = 0; d < devCount; d++)
+                            {
+                                IMMDevice device = null;
+                                try
+                                {
+                                    if (collection.Item(d, out device) == 0 && device != null)
+                                        CollectDeviceSessions(device, result);
+                                }
+                                finally { SafeRelease(device); }
+                            }
+                            return result;
+                        }
+                    }
+
+                    IMMDevice defDevice = null;
+                    try
+                    {
+                        if (enumerator.GetDefaultAudioEndpoint(0, 1, out defDevice) == 0 && defDevice != null)
+                            CollectDeviceSessions(defDevice, result);
+                    }
+                    finally { SafeRelease(defDevice); }
                 }
-                finally { SafeRelease(defDevice); }
-            }
-            catch { }
-            finally
-            {
-                SafeRelease(collection);
-                SafeRelease(enumerator);
+                catch (Exception ex)
+                {
+                    LogComErrorThrottled("GetSessions", ex.Message);
+                }
+                finally
+                {
+                    SafeRelease(collection);
+                    SafeRelease(enumerator);
+                }
             }
             return result;
         }
 
-        public static bool SetMute(string instanceId, bool mute)
+        public static bool SetMute(string deviceId, string instanceId, bool mute)
         {
-            return ApplyToSession(instanceId, delegate(ISimpleAudioVolume vol)
+            return ApplyToSession(deviceId, instanceId, delegate(ISimpleAudioVolume vol)
             {
                 Guid ctx = Guid.Empty;
-                return vol.SetMute(mute, ref ctx) == 0;
+                int hr = vol.SetMute(mute, ref ctx);
+                if (hr != 0) LogComErrorThrottled("SetMute", string.Format("hr=0x{0:X8}", hr));
+                return hr == 0;
             });
         }
 
-        public static bool SetVolume(string instanceId, float level)
+        public static bool SetVolume(string deviceId, string instanceId, float level)
         {
             if (level < 0f) level = 0f;
             if (level > 1f) level = 1f;
-            return ApplyToSession(instanceId, delegate(ISimpleAudioVolume vol)
+            return ApplyToSession(deviceId, instanceId, delegate(ISimpleAudioVolume vol)
             {
                 Guid ctx = Guid.Empty;
-                return vol.SetMasterVolume(level, ref ctx) == 0;
+                int hr = vol.SetMasterVolume(level, ref ctx);
+                if (hr != 0) LogComErrorThrottled("SetVolume", string.Format("hr=0x{0:X8}", hr));
+                return hr == 0;
             });
         }
 
@@ -242,18 +283,22 @@ namespace GameMuteHelper.Core
                 if (mgr.GetSessionEnumerator(out se) != 0 || se == null) return false;
 
                 int count;
-                se.GetCount(out count);
+                if (se.GetCount(out count) != 0) return false;
                 for (int i = 0; i < count; i++)
                 {
                     IAudioSessionControl ctl = null;
                     try
                     {
                         if (se.GetSession(i, out ctl) != 0 || ctl == null) continue;
+                        int state;
+                        if (ctl.GetState(out state) == 0 && state == AudioSessionStateExpired) continue;
+
                         IAudioSessionControl2 c2 = ctl as IAudioSessionControl2;
                         if (c2 == null) continue;
                         string inst;
-                        c2.GetSessionInstanceIdentifier(out inst);
-                        if (inst != instanceId) continue;
+                        if (c2.GetSessionInstanceIdentifier(out inst) != 0) continue;
+                        if (!string.Equals(inst, instanceId, StringComparison.OrdinalIgnoreCase)) continue;
+
                         found = true;
                         ISimpleAudioVolume vol = ctl as ISimpleAudioVolume;
                         return vol != null && action(vol);
@@ -261,7 +306,11 @@ namespace GameMuteHelper.Core
                     finally { SafeRelease(ctl); }
                 }
             }
-            catch { return false; }
+            catch (Exception ex)
+            {
+                LogComErrorThrottled("ApplyToDeviceSession", ex.Message);
+                return false;
+            }
             finally
             {
                 SafeRelease(se);
@@ -270,51 +319,78 @@ namespace GameMuteHelper.Core
             return false;
         }
 
-        private static bool ApplyToSession(string instanceId, Func<ISimpleAudioVolume, bool> action)
+        private static bool ApplyToSession(string deviceId, string instanceId, Func<ISimpleAudioVolume, bool> action)
         {
             if (string.IsNullOrEmpty(instanceId)) return false;
-            IMMDeviceEnumerator enumerator = null;
-            IMMDeviceCollection collection = null;
-            try
+            lock (ComSync)
             {
-                enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
-                if (enumerator.EnumAudioEndpoints(0, 1, out collection) == 0 && collection != null)
-                {
-                    uint devCount;
-                    if (collection.GetCount(out devCount) == 0 && devCount > 0)
-                    {
-                        for (uint d = 0; d < devCount; d++)
-                        {
-                            IMMDevice device = null;
-                            try
-                            {
-                                if (collection.Item(d, out device) != 0 || device == null) continue;
-                                bool found;
-                                bool ok = ApplyToDeviceSession(device, instanceId, action, out found);
-                                if (found) return ok;
-                            }
-                            finally { SafeRelease(device); }
-                        }
-                        return false;
-                    }
-                }
-
-                IMMDevice defDevice = null;
+                IMMDeviceEnumerator enumerator = null;
+                IMMDeviceCollection collection = null;
                 try
                 {
-                    if (enumerator.GetDefaultAudioEndpoint(0, 1, out defDevice) == 0 && defDevice != null)
+                    enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
+
+                    // 快速路径：直接定位已知音频端点，避免高频渐变时遍历全部 4+ 个端点
+                    if (!string.IsNullOrEmpty(deviceId))
                     {
-                        bool found;
-                        return ApplyToDeviceSession(defDevice, instanceId, action, out found);
+                        IMMDevice targetDev = null;
+                        try
+                        {
+                            if (enumerator.GetDevice(deviceId, out targetDev) == 0 && targetDev != null)
+                            {
+                                bool found;
+                                bool ok = ApplyToDeviceSession(targetDev, instanceId, action, out found);
+                                if (found) return ok;
+                            }
+                        }
+                        finally { SafeRelease(targetDev); }
                     }
+
+                    // 回退路径：遍历全部活跃端点
+                    if (enumerator.EnumAudioEndpoints(0, 1, out collection) == 0 && collection != null)
+                    {
+                        uint devCount;
+                        if (collection.GetCount(out devCount) == 0 && devCount > 0)
+                        {
+                            for (uint d = 0; d < devCount; d++)
+                            {
+                                IMMDevice device = null;
+                                try
+                                {
+                                    if (collection.Item(d, out device) == 0 && device != null)
+                                    {
+                                        bool found;
+                                        bool ok = ApplyToDeviceSession(device, instanceId, action, out found);
+                                        if (found) return ok;
+                                    }
+                                }
+                                finally { SafeRelease(device); }
+                            }
+                            return false;
+                        }
+                    }
+
+                    IMMDevice defDevice = null;
+                    try
+                    {
+                        if (enumerator.GetDefaultAudioEndpoint(0, 1, out defDevice) == 0 && defDevice != null)
+                        {
+                            bool found;
+                            return ApplyToDeviceSession(defDevice, instanceId, action, out found);
+                        }
+                    }
+                    finally { SafeRelease(defDevice); }
                 }
-                finally { SafeRelease(defDevice); }
-            }
-            catch { return false; }
-            finally
-            {
-                SafeRelease(collection);
-                SafeRelease(enumerator);
+                catch (Exception ex)
+                {
+                    LogComErrorThrottled("ApplyToSession", ex.Message);
+                    return false;
+                }
+                finally
+                {
+                    SafeRelease(collection);
+                    SafeRelease(enumerator);
+                }
             }
             return false;
         }

@@ -2,31 +2,32 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using GameMuteHelper.Storage;
 using GameMuteHelper.Win32;
 
 namespace GameMuteHelper.Core
 {
-    // 双开友好型性能调度器：
-    // 后台进程：IDLE 优先级 + EcoQoS（调度至能效核/低功耗）+ 极低内存/IO 优先级 + 尾核隔离（不与前台抢性能核与缓存）
-    // 前台进程：ABOVE_NORMAL 优先级 + HighQoS（满血性能核）+ 完整核心亲和性 + 正常内存/IO 优先级
-    // 全程使用标准 Windows 调度 API，无 DLL 注入、无反作弊冲突、不会像强行挂起/1%硬限那样卡死 DWM。
+    // 双开安全性能调度器：
+    // - 后台让路：BELOW_NORMAL 优先级 + EcoQoS（能效核/低功耗）+ 低内存/IO 优先级 + 安全尾核隔离（>=8 核时保留至少 25% 且不少于 2 核，绝不锁死单核 IDLE 导致窗口消息泵饿死点不回前台！）
+    // - 前台加速：立即恢复全核 + HighQoS + ABOVE_NORMAL 优先级 + 正常内存/IO 优先级
+    // - 零延迟响应：WindowFocusWatcher 监听到点击或还原窗口时，瞬间调用 EnsureResponsiveNow 解除限制
     internal static class PerformanceGovernor
     {
         private const uint ProcessSetInformation = 0x0200;
         private const uint ProcessQueryLimitedInformation = 0x1000;
 
-        private const uint IdlePriorityClass = 0x00000040;
         private const uint NormalPriorityClass = 0x00000020;
+        private const uint BelowNormalPriorityClass = 0x00004000;
         private const uint AboveNormalPriorityClass = 0x00008000;
 
         private const int ProcessMemoryPriorityClass = 0;
         private const int ProcessPowerThrottlingClass = 4;
         private const int ProcessIoPriorityClass = 33;
 
-        private const uint MemoryPriorityVeryLow = 1;
+        private const uint MemoryPriorityLow = 2;
         private const uint MemoryPriorityNormal = 5;
 
-        private const int IoPriorityVeryLow = 0;
+        private const int IoPriorityLow = 1;
         private const int IoPriorityNormal = 2;
 
         private const uint PowerThrottlingCurrentVersion = 1;
@@ -60,7 +61,20 @@ namespace GameMuteHelper.Core
         }
 
         private static readonly Dictionary<int, PidState> States = new Dictionary<int, PidState>();
+        private static readonly HashSet<int> DeniedPids = new HashSet<int>();
         private static readonly object Sync = new object();
+
+        // 零延迟唤醒：当用户点击、聚焦或从任务栏还原一个正在后台让路的进程时，立刻恢复全核与正常优先级
+        public static void EnsureResponsiveNow(int pid)
+        {
+            if (pid <= 0) return;
+            lock (Sync)
+            {
+                PidState st;
+                if (!States.TryGetValue(pid, out st) || st.Mode != AppliedMode.Background) return;
+                ApplyForegroundBoostUnlocked(pid, st);
+            }
+        }
 
         public static bool ApplyBackground(int pid, bool autoMinimize)
         {
@@ -68,6 +82,8 @@ namespace GameMuteHelper.Core
 
             lock (Sync)
             {
+                if (DeniedPids.Contains(pid)) return false;
+
                 PidState st;
                 if (States.TryGetValue(pid, out st) && st.Mode == AppliedMode.Background)
                 {
@@ -80,7 +96,16 @@ namespace GameMuteHelper.Core
                 }
 
                 IntPtr h = NativeMethods.OpenProcess(ProcessSetInformation | ProcessQueryLimitedInformation, false, pid);
-                if (h == IntPtr.Zero) return false;
+                if (h == IntPtr.Zero)
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    if (err == 5)
+                    {
+                        DeniedPids.Add(pid);
+                        AppLogger.Log(string.Format("PerformanceGovernor OpenProcess denied (anti-cheat/PPL): pid={0}", pid), "WARN");
+                    }
+                    return false;
+                }
 
                 try
                 {
@@ -91,16 +116,16 @@ namespace GameMuteHelper.Core
                     }
 
                     bool anyOk = false;
-                    if (NativeMethods.SetPriorityClass(h, IdlePriorityClass)) anyOk = true;
+                    // 使用 BELOW_NORMAL 而非 IDLE：让出前台算力同时保证窗口消息泵永不饿死，随时可一键点回前台
+                    if (NativeMethods.SetPriorityClass(h, BelowNormalPriorityClass)) anyOk = true;
                     if (SetPowerThrottling(h, PowerThrottlingExecutionSpeed, PowerThrottlingExecutionSpeed)) anyOk = true;
-                    SetMemoryPriority(h, MemoryPriorityVeryLow);
-                    SetIoPriority(h, IoPriorityVeryLow);
+                    SetMemoryPriority(h, MemoryPriorityLow);
+                    SetIoPriority(h, IoPriorityLow);
 
-                    // 核隔离：默认最低，系统逻辑核心 >= 4 时仅分配末尾 1 个逻辑核
-                    // （Intel 大小核上末尾核即 E-Core，把其余性能核完整留给前台游戏）
+                    // 安全尾核隔离：仅在 >= 8 逻辑核 CPU 上启用，且至少保留 25%（下限 2 核、上限 4 核），绝不锁死单核
                     if (st.HasOriginalAffinity)
                     {
-                        ulong restricted = ComputeMinimalTailAffinityMask(st.OriginalAffinity);
+                        ulong restricted = ComputeSafeTailAffinityMask(st.OriginalAffinity);
                         if (restricted != 0 && restricted != st.OriginalAffinity)
                         {
                             if (NativeMethods.SetProcessAffinityMask(h, new UIntPtr(restricted))) anyOk = true;
@@ -127,39 +152,50 @@ namespace GameMuteHelper.Core
         public static bool ApplyForegroundBoost(int pid)
         {
             if (pid <= 0) return false;
-
             lock (Sync)
             {
+                if (DeniedPids.Contains(pid)) return false;
                 PidState st;
                 if (States.TryGetValue(pid, out st) && st.Mode == AppliedMode.ForegroundBoost)
                     return true;
+                return ApplyForegroundBoostUnlocked(pid, st);
+            }
+        }
 
-                IntPtr h = NativeMethods.OpenProcess(ProcessSetInformation | ProcessQueryLimitedInformation, false, pid);
-                if (h == IntPtr.Zero) return false;
+        private static bool ApplyForegroundBoostUnlocked(int pid, PidState st)
+        {
+            IntPtr h = NativeMethods.OpenProcess(ProcessSetInformation | ProcessQueryLimitedInformation, false, pid);
+            if (h == IntPtr.Zero)
+            {
+                int err = Marshal.GetLastWin32Error();
+                if (err == 5) DeniedPids.Add(pid);
+                return false;
+            }
 
-                try
+            try
+            {
+                if (st == null)
                 {
-                    if (st == null)
-                    {
-                        st = CaptureOriginal(h);
-                        States[pid] = st;
-                    }
+                    st = CaptureOriginal(h);
+                    States[pid] = st;
+                }
 
-                    // 恢复全部核心亲和性 + HighQoS + AboveNormal 优先级 + 正常内存/IO
-                    if (st.HasOriginalAffinity)
-                        NativeMethods.SetProcessAffinityMask(h, new UIntPtr(st.OriginalAffinity));
+                bool anyOk = false;
+                if (st.HasOriginalAffinity && NativeMethods.SetProcessAffinityMask(h, new UIntPtr(st.OriginalAffinity)))
+                    anyOk = true;
+                if (NativeMethods.SetPriorityClass(h, AboveNormalPriorityClass)) anyOk = true;
+                if (SetPowerThrottling(h, PowerThrottlingExecutionSpeed, 0)) anyOk = true;
+                SetMemoryPriority(h, MemoryPriorityNormal);
+                SetIoPriority(h, IoPriorityNormal);
 
-                    NativeMethods.SetPriorityClass(h, AboveNormalPriorityClass);
-                    SetPowerThrottling(h, PowerThrottlingExecutionSpeed, 0); // HighQoS: 关闭节能限速
-                    SetMemoryPriority(h, MemoryPriorityNormal);
-                    SetIoPriority(h, IoPriorityNormal);
-
+                if (anyOk)
+                {
                     st.Mode = AppliedMode.ForegroundBoost;
                     st.MinimizedOnce = false;
-                    return true;
                 }
-                finally { NativeMethods.CloseHandle(h); }
+                return anyOk;
             }
+            finally { NativeMethods.CloseHandle(h); }
         }
 
         public static void RestorePid(int pid)
@@ -181,7 +217,7 @@ namespace GameMuteHelper.Core
                     NativeMethods.SetProcessAffinityMask(h, new UIntPtr(st.OriginalAffinity));
                 uint prio = st.OriginalPriority != 0 ? st.OriginalPriority : NormalPriorityClass;
                 NativeMethods.SetPriorityClass(h, prio);
-                SetPowerThrottling(h, 0, 0); // 交还给 Windows 默认调度
+                SetPowerThrottling(h, 0, 0);
                 SetMemoryPriority(h, MemoryPriorityNormal);
                 SetIoPriority(h, IoPriorityNormal);
             }
@@ -195,6 +231,7 @@ namespace GameMuteHelper.Core
             {
                 List<int> pids = new List<int>(States.Keys);
                 for (int i = 0; i < pids.Count; i++) RestorePidUnlocked(pids[i]);
+                DeniedPids.Clear();
             }
         }
 
@@ -202,18 +239,26 @@ namespace GameMuteHelper.Core
         {
             lock (Sync)
             {
-                if (States.Count == 0) return;
-                List<int> dead = null;
-                foreach (int pid in States.Keys)
+                if (States.Count > 0)
                 {
-                    if (!livePids.Contains(pid))
+                    List<int> dead = null;
+                    foreach (int pid in States.Keys)
                     {
-                        if (dead == null) dead = new List<int>();
-                        dead.Add(pid);
+                        if (!livePids.Contains(pid))
+                        {
+                            if (dead == null) dead = new List<int>();
+                            dead.Add(pid);
+                        }
+                    }
+                    if (dead != null)
+                    {
+                        for (int i = 0; i < dead.Count; i++) States.Remove(dead[i]);
                     }
                 }
-                if (dead == null) return;
-                for (int i = 0; i < dead.Count; i++) States.Remove(dead[i]);
+                if (DeniedPids.Count > 0)
+                {
+                    DeniedPids.RemoveWhere(delegate(int pid) { return !livePids.Contains(pid); });
+                }
             }
         }
 
@@ -244,20 +289,23 @@ namespace GameMuteHelper.Core
             return st;
         }
 
-        private static ulong ComputeMinimalTailAffinityMask(ulong originalMask)
+        // 安全尾核掩码：仅在 >= 8 逻辑核 CPU 上隔离核心，至少保留 2 核（最多 4 核），防止多线程游戏消息泵死锁
+        private static ulong ComputeSafeTailAffinityMask(ulong originalMask)
         {
-            int count = 0;
-            int lastBit = -1;
+            List<int> bits = new List<int>();
             for (int bit = 0; bit < 64; bit++)
             {
-                if (((originalMask >> bit) & 1UL) != 0)
-                {
-                    count++;
-                    lastBit = bit;
-                }
+                if (((originalMask >> bit) & 1UL) != 0) bits.Add(bit);
             }
-            if (count < 4 || lastBit < 0) return originalMask;
-            return 1UL << lastBit;
+            if (bits.Count < 8) return originalMask;
+
+            int keep = Math.Max(2, Math.Min(4, bits.Count / 4));
+            ulong mask = 0;
+            for (int i = bits.Count - keep; i < bits.Count; i++)
+            {
+                mask |= (1UL << bits[i]);
+            }
+            return mask;
         }
 
         private static bool SetPowerThrottling(IntPtr h, uint controlMask, uint stateMask)

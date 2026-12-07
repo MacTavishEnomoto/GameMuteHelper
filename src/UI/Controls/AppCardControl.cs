@@ -122,7 +122,7 @@ namespace GameMuteHelper.UI.Controls
             _methodBtn.Size = new Size(Theme.S(60), Theme.S(26));
             _methodBtn.Text = "让路 ▾";
             _methodBtn.Click += (s, e) => ShowMethodMenu();
-            if (tips != null) tips.SetToolTip(_methodBtn, "智能让路：后台默认最低单核 + EcoQoS，前台满血加速；点击可开关后台自动最小化");
+            if (tips != null) tips.SetToolTip(_methodBtn, "智能让路：后台低优安全让核 + EcoQoS，前台满血加速（绝不锁死切回前台）；点击可开关后台自动最小化");
             Controls.Add(_methodBtn);
 
             _actionBtn = new PillButton();
@@ -175,7 +175,7 @@ namespace GameMuteHelper.UI.Controls
                 _methodMenu.Font = Theme.FontSmall;
                 _methodMenu.ShowImageMargin = false;
 
-                ToolStripMenuItem desc = new ToolStripMenuItem("智能让路：后台最低单核+EcoQoS / 前台加速");
+                ToolStripMenuItem desc = new ToolStripMenuItem("智能让路：后台低优安全让核+EcoQoS / 前台加速");
                 desc.Enabled = false;
                 _methodMenu.Items.Add(desc);
 

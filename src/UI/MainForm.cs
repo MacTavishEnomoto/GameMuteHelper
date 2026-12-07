@@ -15,27 +15,31 @@ using GameMuteHelper.Win32;
 
 namespace GameMuteHelper.UI
 {
+    // 轻量化响应式主窗体：
+    // - 不直接操作 COM 音频或枚举系统进程，所有核心逻辑完全由独立 MTA 线程 MonitorEngine 负责；
+    // - 通过 WindowFocusWatcher 监听 Win32 前台/最小化/还原事件并零延迟转发给引擎；
+    // - 仅根据引擎发布的不可变 EngineSnapshot 刷新卡片、徽章与托盘。
     internal class MainForm : Form
     {
-        private const int MonitorIntervalMs = 400;
-        private const int FadeStepMs = 50;
-
         private readonly EventWaitHandle _showEvent;
         private readonly bool _isAdmin;
         private readonly string _selfProcName;
-        private readonly MonitorService _monitor = new MonitorService();
+        private readonly MonitorEngine _engine;
+        private readonly WindowFocusWatcher _focusWatcher;
 
         private readonly Dictionary<string, Image> _iconCache = new Dictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _iconLoading = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private readonly object _iconCacheSync = new object();
-        private Dictionary<string, string> _runningTitles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private readonly List<AppCardControl> _visibleCards = new List<AppCardControl>();
 
+        private EngineSnapshot _snapshot;
         private bool _exiting;
         private bool _autostartUpdating;
-        private bool _scanInFlight;
         private string _lastTrayKey = "";
         private string _lastSearchQuery = "";
+        private string _lastRuleSignature = "";
         private int _lastViewIndex = -1;
+        private int _uiSyncPending;
 
         private ToolTip _tips;
         private SegmentedTabs _tabs;
@@ -59,8 +63,7 @@ namespace GameMuteHelper.UI
         private Icon _iconActive;
         private Icon _iconMuted;
         private Icon _iconPaused;
-        private System.Windows.Forms.Timer _monitorTimer;
-        private System.Windows.Forms.Timer _fadeTimer;
+        private System.Windows.Forms.Timer _uiHeartbeatTimer;
         private IMessageFilter _wheelFilter;
 
         public MainForm(EventWaitHandle showEvent, bool startBackground, bool isAdmin)
@@ -69,38 +72,38 @@ namespace GameMuteHelper.UI
             _isAdmin = isAdmin;
             using (Process cur = Process.GetCurrentProcess()) _selfProcName = cur.ProcessName;
 
-            _monitor.StatusMessage += SetFooterMessage;
+            _engine = new MonitorEngine(_selfProcName);
+            _snapshot = _engine.LatestSnapshot;
 
             Theme.InitScale(this);
             BuildIcons();
             BuildUI();
             BuildTray();
 
+            _engine.SnapshotUpdated += OnEngineSnapshot;
+            _engine.StatusMessage += OnEngineStatusMessage;
+
+            _focusWatcher = new WindowFocusWatcher();
+            _focusWatcher.FocusActivity += _engine.NotifyFocusActivity;
+
             SystemEvents.SessionEnding += OnSessionEnding;
-            ScanRunningProcesses();
+
             RebuildCardList();
             UpdateHeaderAndTray();
 
-            _monitorTimer = new System.Windows.Forms.Timer();
-            _monitorTimer.Interval = MonitorIntervalMs;
-            _monitorTimer.Tick += OnMonitorTick;
-            _monitorTimer.Start();
+            _engine.Start();
 
-            _fadeTimer = new System.Windows.Forms.Timer();
-            _fadeTimer.Interval = FadeStepMs;
-            _fadeTimer.Tick += delegate
-            {
-                try { _monitor.StepFades(); }
-                catch (Exception ex) { AppLogger.Log("Fade tick error: " + ex.Message, "ERROR"); }
-            };
-            _fadeTimer.Start();
+            // 仅负责单实例唤醒信号与托盘状态同步（极轻量，不做任何重 I/O）
+            _uiHeartbeatTimer = new System.Windows.Forms.Timer();
+            _uiHeartbeatTimer.Interval = 250;
+            _uiHeartbeatTimer.Tick += OnUiHeartbeat;
+            _uiHeartbeatTimer.Start();
 
             _wheelFilter = new WheelScrollFilter(this, _cardsHost);
             Application.AddMessageFilter(_wheelFilter);
 
             if (startBackground)
             {
-                // 保持 WindowState=Normal，避免首次 Show() 在 Minimized 状态下以 0x0 建句柄导致白屏
                 ShowInTaskbar = false;
             }
         }
@@ -194,7 +197,7 @@ namespace GameMuteHelper.UI
             _tabs.Anchor = AnchorStyles.Top | AnchorStyles.Right;
             _tabs.SelectedIndexChanged += (s, e) =>
             {
-                if (_tabs.SelectedIndex == 1) ScanRunningProcesses();
+                if (_tabs.SelectedIndex == 1) _engine.RequestRunningScan();
                 _refreshBtn.Visible = (_tabs.SelectedIndex == 1);
                 RebuildCardList();
             };
@@ -222,9 +225,8 @@ namespace GameMuteHelper.UI
             _refreshBtn.Visible = false;
             _refreshBtn.Click += (s, e) =>
             {
-                ScanRunningProcesses();
-                RebuildCardList();
-                SetFooterMessage("正在后台刷新运行中的程序列表...");
+                _engine.RequestRunningScan();
+                SetFooterMessage("正在刷新运行中的程序列表...");
             };
             toolbar.Controls.Add(_refreshBtn);
 
@@ -280,12 +282,12 @@ namespace GameMuteHelper.UI
 
             _debounceMenu = BuildPresetMenu(new int[] { 0, 300, 500, 1000, 2000, 3000 }, "0 ms (立即触发)", delegate(int val)
             {
-                _monitor.SetDebounceMs(val);
+                _engine.SetDebounceMs(val);
                 _debounceBtn.Text = string.Format("防抖 {0}ms ▾", val);
             });
 
             _debounceBtn = new PillButton();
-            _debounceBtn.Text = string.Format("防抖 {0}ms ▾", _monitor.Config.DebounceMs);
+            _debounceBtn.Text = string.Format("防抖 {0}ms ▾", _snapshot.DebounceMs);
             _debounceBtn.Style = PillStyle.Subtle;
             _debounceBtn.Font = Theme.FontSmall;
             _debounceBtn.CornerRadius = 6;
@@ -296,12 +298,12 @@ namespace GameMuteHelper.UI
 
             _fadeMenu = BuildPresetMenu(new int[] { 0, 200, 500, 1000, 2000, 3000 }, "0 ms (瞬间切换)", delegate(int val)
             {
-                _monitor.SetFadeMs(val);
+                _engine.SetFadeMs(val);
                 _fadeBtn.Text = string.Format("渐变 {0}ms ▾", val);
             });
 
             _fadeBtn = new PillButton();
-            _fadeBtn.Text = string.Format("渐变 {0}ms ▾", _monitor.Config.FadeMs);
+            _fadeBtn.Text = string.Format("渐变 {0}ms ▾", _snapshot.FadeMs);
             _fadeBtn.Style = PillStyle.Subtle;
             _fadeBtn.Font = Theme.FontSmall;
             _fadeBtn.CornerRadius = 6;
@@ -419,120 +421,169 @@ namespace GameMuteHelper.UI
             _tray.ContextMenuStrip = menu;
         }
 
-        private void ScanRunningProcesses()
+        // --- 来自引擎线程的回调（合并节流后安全切回 UI 线程） ---
+
+        private void OnEngineSnapshot(EngineSnapshot snap)
         {
-            if (_scanInFlight) return;
-            _scanInFlight = true;
+            if (_exiting || IsDisposed || !IsHandleCreated) return;
+            if (Interlocked.Exchange(ref _uiSyncPending, 1) != 0) return;
+            try
+            {
+                BeginInvoke((Action)delegate
+                {
+                    Interlocked.Exchange(ref _uiSyncPending, 0);
+                    if (_exiting || IsDisposed) return;
+                    ApplySnapshotToUi(_engine.LatestSnapshot);
+                });
+            }
+            catch
+            {
+                Interlocked.Exchange(ref _uiSyncPending, 0);
+            }
+        }
+
+        private void OnEngineStatusMessage(string msg)
+        {
+            if (_exiting || IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke((Action)delegate { SetFooterMessage(msg); });
+            }
+            catch { }
+        }
+
+        private void OnUiHeartbeat(object sender, EventArgs e)
+        {
+            if (_exiting) return;
+            try
+            {
+                if (_showEvent.WaitOne(0)) ShowMainWindow();
+                EngineSnapshot latest = _engine.LatestSnapshot;
+                if (latest != null && !ReferenceEquals(latest, _snapshot))
+                {
+                    ApplySnapshotToUi(latest);
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Log("UI heartbeat error: " + ex.Message, "ERROR");
+            }
+        }
+
+        private void ApplySnapshotToUi(EngineSnapshot snap)
+        {
+            if (snap == null) return;
+            _snapshot = snap;
+            UpdateHeaderAndTray();
+            ScheduleMissingIcons(snap);
+
+            if (!Visible) return;
+
+            _tabs.SetLabels(string.Format("已接管 ({0})", snap.RuleCount), "运行中");
+            string sig = ComputeRuleSignature(snap.Rules);
+            bool rulesChanged = !string.Equals(sig, _lastRuleSignature, StringComparison.Ordinal);
+
+            if (_tabs.SelectedIndex == 0)
+            {
+                if (rulesChanged)
+                {
+                    RebuildCardList();
+                }
+                else
+                {
+                    for (int i = 0; i < _visibleCards.Count; i++)
+                    {
+                        AppCardControl card = _visibleCards[i];
+                        RunningAppInfo info;
+                        if (snap.RunningApps.TryGetValue(card.ProcessName, out info))
+                            card.UpdateTitle(info.WindowTitle);
+                        Image ico = GetCachedIcon(card.ProcessName);
+                        if (ico != null) card.UpdateIcon(ico);
+                        ApplyCardBadge(card);
+                    }
+                }
+            }
+            else
+            {
+                if (rulesChanged || !TrySoftRefreshRunningCards())
+                {
+                    RebuildCardList();
+                }
+            }
+        }
+
+        private static string ComputeRuleSignature(Dictionary<string, AppRule> rules)
+        {
+            if (rules == null || rules.Count == 0) return "";
+            List<string> keys = rules.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToList();
+            return string.Join("|", keys.ToArray());
+        }
+
+        // 仅在后台提取缺失的 EXE 文件图标（纯磁盘读取，绝不碰 Core Audio COM）
+        private void ScheduleMissingIcons(EngineSnapshot snap)
+        {
+            if (snap == null || snap.RunningApps == null) return;
+            List<KeyValuePair<string, string>> toLoad = null;
+            lock (_iconCacheSync)
+            {
+                foreach (KeyValuePair<string, RunningAppInfo> kv in snap.RunningApps)
+                {
+                    if (string.IsNullOrEmpty(kv.Value.ExePath)) continue;
+                    if (_iconCache.ContainsKey(kv.Key) || _iconLoading.Contains(kv.Key)) continue;
+                    _iconLoading.Add(kv.Key);
+                    if (toLoad == null) toLoad = new List<KeyValuePair<string, string>>();
+                    toLoad.Add(new KeyValuePair<string, string>(kv.Key, kv.Value.ExePath));
+                }
+            }
+            if (toLoad == null) return;
 
             ThreadPool.QueueUserWorkItem(delegate
             {
-                Dictionary<string, string> found = null;
-                Dictionary<string, Image> newIcons = null;
-                try
+                Dictionary<string, Image> loaded = new Dictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < toLoad.Count; i++)
                 {
-                    ScanRunningProcessesWorker(out found, out newIcons);
-                }
-                catch (Exception ex)
-                {
-                    AppLogger.Log("Scan running processes failed: " + ex.Message, "ERROR");
-                }
-
-                try
-                {
-                    if (IsDisposed || !IsHandleCreated)
+                    string name = toLoad[i].Key;
+                    string path = toLoad[i].Value;
+                    try
                     {
-                        _scanInFlight = false;
-                        return;
-                    }
-                    BeginInvoke((Action)delegate
-                    {
-                        _scanInFlight = false;
-                        if (found == null) return;
-                        _runningTitles = found;
-                        lock (_iconCacheSync)
+                        if (File.Exists(path))
                         {
-                            foreach (KeyValuePair<string, Image> kv in newIcons)
+                            using (Icon ico = Icon.ExtractAssociatedIcon(path))
                             {
-                                if (!_iconCache.ContainsKey(kv.Key)) _iconCache[kv.Key] = kv.Value;
-                                else kv.Value.Dispose();
+                                if (ico != null) loaded[name] = ico.ToBitmap();
                             }
                         }
-                        if (_tabs != null && _tabs.SelectedIndex == 1)
+                    }
+                    catch { }
+                }
+
+                lock (_iconCacheSync)
+                {
+                    for (int i = 0; i < toLoad.Count; i++) _iconLoading.Remove(toLoad[i].Key);
+                    foreach (KeyValuePair<string, Image> kv in loaded)
+                    {
+                        if (!_iconCache.ContainsKey(kv.Key)) _iconCache[kv.Key] = kv.Value;
+                        else kv.Value.Dispose();
+                    }
+                }
+
+                if (loaded.Count > 0 && !_exiting && !IsDisposed && IsHandleCreated)
+                {
+                    try
+                    {
+                        BeginInvoke((Action)delegate
                         {
-                            RebuildCardList();
-                        }
-                        else if (_tabs != null && _tabs.SelectedIndex == 0)
-                        {
+                            if (_exiting || IsDisposed || !Visible) return;
                             for (int i = 0; i < _visibleCards.Count; i++)
                             {
-                                AppCardControl card = _visibleCards[i];
-                                string title;
-                                if (_runningTitles.TryGetValue(card.ProcessName, out title)) card.UpdateTitle(title);
-                                Image ico = GetCachedIcon(card.ProcessName);
-                                if (ico != null) card.UpdateIcon(ico);
+                                Image ico = GetCachedIcon(_visibleCards[i].ProcessName);
+                                if (ico != null) _visibleCards[i].UpdateIcon(ico);
                             }
-                        }
-                    });
-                }
-                catch
-                {
-                    _scanInFlight = false;
+                        });
+                    }
+                    catch { }
                 }
             });
-        }
-
-        private void ScanRunningProcessesWorker(out Dictionary<string, string> foundOut, out Dictionary<string, Image> newIconsOut)
-        {
-            Dictionary<string, Image> newIcons = new Dictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
-            HashSet<int> audioPids = new HashSet<int>();
-            List<AudioSessionInfo> sessions = AudioEngine.GetSessions();
-            for (int i = 0; i < sessions.Count; i++)
-            {
-                if (sessions[i].Pid > 0) audioPids.Add((int)sessions[i].Pid);
-            }
-
-            Dictionary<string, string> found = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            Process[] procs = Process.GetProcesses();
-            for (int i = 0; i < procs.Length; i++)
-            {
-                Process p = procs[i];
-                try
-                {
-                    string pn = p.ProcessName;
-                    if (pn.Equals(_selfProcName, StringComparison.OrdinalIgnoreCase)) continue;
-                    bool hasWin = p.MainWindowHandle != IntPtr.Zero;
-                    if (hasWin || audioPids.Contains(p.Id))
-                    {
-                        string title = p.MainWindowTitle;
-                        if (string.IsNullOrEmpty(title) && hasWin) title = NativeMethods.GetWindowTitle(p.MainWindowHandle);
-                        if (!found.ContainsKey(pn) || (string.IsNullOrEmpty(found[pn]) && !string.IsNullOrEmpty(title)))
-                            found[pn] = title ?? "";
-
-                        lock (_iconCacheSync)
-                        {
-                            if (!_iconCache.ContainsKey(pn) && !newIcons.ContainsKey(pn))
-                            {
-                                try
-                                {
-                                    string exePath = ProcessKinship.GetExePath(p.Id);
-                                    if (!string.IsNullOrEmpty(exePath) && File.Exists(exePath))
-                                    {
-                                        using (Icon ico = Icon.ExtractAssociatedIcon(exePath))
-                                        {
-                                            if (ico != null) newIcons[pn] = ico.ToBitmap();
-                                        }
-                                    }
-                                }
-                                catch { }
-                            }
-                        }
-                    }
-                }
-                catch { }
-                finally { p.Dispose(); }
-            }
-            foundOut = found;
-            newIconsOut = newIcons;
         }
 
         private Image GetCachedIcon(string procName)
@@ -546,7 +597,10 @@ namespace GameMuteHelper.UI
 
         private void RebuildCardList()
         {
-            _tabs.SetLabels(string.Format("已接管 ({0})", _monitor.RuleCount), "运行中");
+            EngineSnapshot snap = _snapshot ?? _engine.LatestSnapshot;
+            if (snap == null) return;
+
+            _tabs.SetLabels(string.Format("已接管 ({0})", snap.RuleCount), "运行中");
             string q = _searchInput.Query.ToLowerInvariant();
             bool managedTab = (_tabs.SelectedIndex == 0);
             bool resetScroll = (_lastViewIndex != _tabs.SelectedIndex) || !string.Equals(_lastSearchQuery, q, StringComparison.Ordinal);
@@ -561,6 +615,7 @@ namespace GameMuteHelper.UI
             int savedScrollY = resetScroll ? 0 : Math.Max(0, -_cardsHost.AutoScrollPosition.Y);
             _lastViewIndex = _tabs.SelectedIndex;
             _lastSearchQuery = q;
+            _lastRuleSignature = ComputeRuleSignature(snap.Rules);
 
             _cardsHost.SuspendLayout();
             _cardsHost.AutoScrollPosition = new Point(0, 0);
@@ -572,9 +627,9 @@ namespace GameMuteHelper.UI
             _visibleCards.Clear();
 
             List<string> names = managedTab
-                ? _monitor.GetManagedNamesSorted()
-                : _runningTitles.Keys
-                    .OrderBy(k => _monitor.HasRule(k) ? 1 : 0)
+                ? snap.Rules.Keys.OrderBy(k => k, StringComparer.OrdinalIgnoreCase).ToList()
+                : snap.RunningApps.Keys
+                    .OrderBy(k => snap.Rules.ContainsKey(k) ? 1 : 0)
                     .ThenBy(k => k, StringComparer.OrdinalIgnoreCase)
                     .ToList();
 
@@ -585,21 +640,23 @@ namespace GameMuteHelper.UI
             for (int i = 0; i < names.Count; i++)
             {
                 string name = names[i];
-                string title = _runningTitles.ContainsKey(name) ? _runningTitles[name] : "";
+                RunningAppInfo runInfo;
+                string title = snap.RunningApps.TryGetValue(name, out runInfo) ? (runInfo.WindowTitle ?? "") : "";
                 if (!string.IsNullOrEmpty(q))
                 {
                     if (!name.ToLowerInvariant().Contains(q) && !title.ToLowerInvariant().Contains(q)) continue;
                 }
 
-                AppRule rule = _monitor.GetRule(name);
+                AppRule rule;
+                snap.Rules.TryGetValue(name, out rule);
                 AppCardControl card = new AppCardControl(name, title, GetCachedIcon(name), managedTab, rule, rule != null, _tips);
                 card.Location = new Point(padX, y);
                 card.Width = cardW;
 
                 if (managedTab)
                 {
-                    card.LimitRuleChanged += _monitor.UpdateLimitRule;
-                    card.AudioRuleChanged += _monitor.UpdateAudioRule;
+                    card.LimitRuleChanged += _engine.UpdateLimitRule;
+                    card.AudioRuleChanged += _engine.UpdateAudioRule;
                     card.RemoveClicked += OnRemoveRule;
                 }
                 else
@@ -636,19 +693,20 @@ namespace GameMuteHelper.UI
 
         private bool TrySoftRefreshRunningCards()
         {
-            if (_visibleCards.Count == 0) return false;
+            EngineSnapshot snap = _snapshot;
+            if (snap == null || _visibleCards.Count == 0) return false;
             for (int i = 0; i < _visibleCards.Count; i++)
             {
                 AppCardControl card = _visibleCards[i];
                 if (card.IsManagedView) return false;
-                if (card.IsAlreadyManaged != _monitor.HasRule(card.ProcessName)) return false;
+                if (card.IsAlreadyManaged != snap.Rules.ContainsKey(card.ProcessName)) return false;
             }
 
-            if (_visibleCards.Count != _runningTitles.Count) return false;
+            if (_visibleCards.Count != snap.RunningApps.Count) return false;
             HashSet<string> current = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < _visibleCards.Count; i++) current.Add(_visibleCards[i].ProcessName);
-            if (current.Count != _runningTitles.Count) return false;
-            foreach (string k in _runningTitles.Keys)
+            if (current.Count != snap.RunningApps.Count) return false;
+            foreach (string k in snap.RunningApps.Keys)
             {
                 if (!current.Contains(k)) return false;
             }
@@ -656,9 +714,9 @@ namespace GameMuteHelper.UI
             for (int i = 0; i < _visibleCards.Count; i++)
             {
                 AppCardControl card = _visibleCards[i];
-                string title;
-                _runningTitles.TryGetValue(card.ProcessName, out title);
-                card.UpdateTitle(title ?? "");
+                RunningAppInfo info;
+                if (snap.RunningApps.TryGetValue(card.ProcessName, out info))
+                    card.UpdateTitle(info.WindowTitle ?? "");
                 Image ico = GetCachedIcon(card.ProcessName);
                 if (ico != null) card.UpdateIcon(ico);
                 ApplyCardBadge(card);
@@ -675,23 +733,33 @@ namespace GameMuteHelper.UI
 
         private void ApplyCardBadge(AppCardControl card)
         {
-            card.SetBadge(_monitor.GetAppBadge(card.ProcessName, card.IsManagedView, _runningTitles.ContainsKey(card.ProcessName)));
+            EngineSnapshot snap = _snapshot;
+            if (snap == null) return;
+            if (snap.IsPaused && card.IsManagedView)
+            {
+                card.SetBadge(new AppStatusBadge("已暂停", AppStatusTone.Neutral));
+                return;
+            }
+            AppStatusBadge badge;
+            if (snap.Badges.TryGetValue(card.ProcessName, out badge))
+            {
+                card.SetBadge(badge);
+                return;
+            }
+            bool running = snap.LiveProcessNames.Contains(card.ProcessName) || snap.RunningApps.ContainsKey(card.ProcessName);
+            card.SetBadge(running
+                ? new AppStatusBadge("运行中", AppStatusTone.Active)
+                : new AppStatusBadge("未运行", AppStatusTone.Neutral));
         }
 
         private void OnRemoveRule(string procName)
         {
-            if (!_monitor.RemoveRule(procName)) return;
-            RebuildCardList();
-            UpdateHeaderAndTray();
-            SetFooterMessage("已移除 " + procName);
+            _engine.RemoveRule(procName);
         }
 
         private void OnAddRunningApp(string procName)
         {
-            if (!_monitor.AddRule(procName)) return;
-            RebuildCardList();
-            UpdateHeaderAndTray();
-            SetFooterMessage("已接管 " + procName + "（默认开启后台降音量）");
+            _engine.AddRule(procName);
         }
 
         private void OnAddExeClicked(object sender, EventArgs e)
@@ -703,13 +771,13 @@ namespace GameMuteHelper.UI
                 dlg.Multiselect = true;
                 if (dlg.ShowDialog(this) != DialogResult.OK) return;
 
-                int added = 0;
+                List<string> toAdd = new List<string>();
                 for (int i = 0; i < dlg.FileNames.Length; i++)
                 {
                     string fp = dlg.FileNames[i];
                     string pn = Path.GetFileNameWithoutExtension(fp);
                     if (string.IsNullOrEmpty(pn) || pn.Equals(_selfProcName, StringComparison.OrdinalIgnoreCase)) continue;
-                    if (_monitor.AddRule(pn)) added++;
+                    toAdd.Add(pn);
                     lock (_iconCacheSync)
                     {
                         if (!_iconCache.ContainsKey(pn))
@@ -725,42 +793,18 @@ namespace GameMuteHelper.UI
                         }
                     }
                 }
-                if (added > 0)
+                if (toAdd.Count > 0)
                 {
                     _tabs.SelectedIndex = 0;
-                    RebuildCardList();
-                    UpdateHeaderAndTray();
-                    SetFooterMessage(string.Format("已添加 {0} 个程序并即时生效", added));
+                    _engine.AddRules(toAdd);
                 }
             }
         }
 
         private void TogglePaused()
         {
-            _monitor.SetPaused(!_monitor.IsPaused);
-            if (Visible)
-            {
-                for (int i = 0; i < _visibleCards.Count; i++) ApplyCardBadge(_visibleCards[i]);
-            }
-            UpdateHeaderAndTray();
-        }
-
-        private void OnMonitorTick(object sender, EventArgs e)
-        {
-            try
-            {
-                if (_showEvent.WaitOne(0)) ShowMainWindow();
-                _monitor.Tick();
-                if (Visible)
-                {
-                    for (int i = 0; i < _visibleCards.Count; i++) ApplyCardBadge(_visibleCards[i]);
-                }
-                UpdateHeaderAndTray();
-            }
-            catch (Exception ex)
-            {
-                AppLogger.Log("Monitor tick error: " + ex.Message, "ERROR");
-            }
+            bool paused = _snapshot != null && _snapshot.IsPaused;
+            _engine.SetPaused(!paused);
         }
 
         private void SetFooterMessage(string msg)
@@ -770,14 +814,13 @@ namespace GameMuteHelper.UI
 
         private void UpdateHeaderAndTray()
         {
-            bool paused = _monitor.IsPaused;
-            bool throttling = _monitor.IsThrottling;
-            int count = _monitor.RuleCount;
-            string key = string.Format("{0}|{1}|{2}", paused, throttling, count);
+            EngineSnapshot snap = _snapshot;
+            if (snap == null) return;
+            string key = string.Format("{0}|{1}|{2}", snap.IsPaused, snap.IsThrottling, snap.RuleCount);
             if (key == _lastTrayKey) return;
             _lastTrayKey = key;
 
-            if (paused)
+            if (snap.IsPaused)
             {
                 _tray.Icon = _iconPaused;
                 _tray.Text = "GameMuteHelper · 已暂停";
@@ -788,15 +831,15 @@ namespace GameMuteHelper.UI
             }
             else
             {
-                _tray.Icon = throttling ? _iconMuted : _iconActive;
-                string tip = throttling
-                    ? string.Format("GameMuteHelper · 后台节流中 ({0})", count)
-                    : string.Format("GameMuteHelper · 监控中 ({0})", count);
+                _tray.Icon = snap.IsThrottling ? _iconMuted : _iconActive;
+                string tip = snap.IsThrottling
+                    ? string.Format("GameMuteHelper · 后台节流中 ({0})", snap.RuleCount)
+                    : string.Format("GameMuteHelper · 监控中 ({0})", snap.RuleCount);
                 _tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
                 _pauseBtn.Text = "暂停";
                 _miPause.Text = "暂停监控";
                 _statusBadge.Text = _isAdmin ? "● 监控中 · 管理员" : "● 监控中 · 标准模式";
-                _statusBadge.ForeColor = throttling ? Theme.Amber : Theme.Green;
+                _statusBadge.ForeColor = snap.IsThrottling ? Theme.Amber : Theme.Green;
             }
         }
 
@@ -806,17 +849,20 @@ namespace GameMuteHelper.UI
                 WindowState = FormWindowState.Normal;
             if (!ShowInTaskbar)
                 ShowInTaskbar = true;
+
+            _snapshot = _engine.LatestSnapshot;
             if (!Visible)
             {
                 Show();
                 PerformLayout();
                 RebuildCardList();
-                ScanRunningProcesses();
+                _engine.RequestRunningScan();
             }
             else
             {
                 PerformLayout();
             }
+            UpdateHeaderAndTray();
             Invalidate(true);
             Update();
             Activate();
@@ -825,8 +871,8 @@ namespace GameMuteHelper.UI
 
         private void OnSessionEnding(object sender, SessionEndingEventArgs e)
         {
-            AppLogger.Log("Session ending; restoring audio and CPU limits.");
-            _monitor.RestoreAllForShutdown();
+            AppLogger.Log("Session ending; restoring audio and performance settings.");
+            _engine.StopAndRestore();
         }
 
         private void ExitApplication()
@@ -835,10 +881,10 @@ namespace GameMuteHelper.UI
             _exiting = true;
             AppLogger.Log("Exiting GameMuteHelper.");
             try { SystemEvents.SessionEnding -= OnSessionEnding; } catch { }
-            try { if (_monitorTimer != null) { _monitorTimer.Stop(); _monitorTimer.Dispose(); } } catch { }
-            try { if (_fadeTimer != null) { _fadeTimer.Stop(); _fadeTimer.Dispose(); } } catch { }
+            try { if (_uiHeartbeatTimer != null) { _uiHeartbeatTimer.Stop(); _uiHeartbeatTimer.Dispose(); } } catch { }
+            try { if (_focusWatcher != null) _focusWatcher.Dispose(); } catch { }
             try { if (_wheelFilter != null) Application.RemoveMessageFilter(_wheelFilter); } catch { }
-            try { _monitor.RestoreAllForShutdown(); } catch { }
+            try { _engine.Dispose(); } catch { }
             try { if (_tray != null) { _tray.Visible = false; _tray.Dispose(); } } catch { }
             try { if (_debounceMenu != null) _debounceMenu.Dispose(); } catch { }
             try { if (_fadeMenu != null) _fadeMenu.Dispose(); } catch { }

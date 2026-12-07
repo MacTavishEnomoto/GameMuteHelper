@@ -4,24 +4,6 @@ using System.Runtime.Serialization;
 
 namespace GameMuteHelper.Models
 {
-    internal static class LimitMethods
-    {
-        public const string Smart = "smart";
-        public const int DefaultBudgetPercent = 15;
-
-        public static string Normalize(string m)
-        {
-            return Smart;
-        }
-
-        public static int Clamp(int v)
-        {
-            if (v < 1) v = 1;
-            if (v > 100) v = 100;
-            return v;
-        }
-    }
-
     internal static class AudioModes
     {
         public const string Attenuate = "attenuate";
@@ -29,11 +11,6 @@ namespace GameMuteHelper.Models
         public const int MinVolumePercent = 1;
         public const int MaxVolumePercent = 90;
         public const int DefaultVolume = 30;
-
-        public static string Normalize(string m)
-        {
-            return Attenuate;
-        }
 
         public static int ClampVolume(int v)
         {
@@ -47,23 +24,22 @@ namespace GameMuteHelper.Models
     internal class AppRule
     {
         [DataMember] public string Name { get; set; }
-        [DataMember] public string Method { get; set; }
         [DataMember] public bool Mute { get; set; }
         [DataMember] public bool LimitFps { get; set; }
-        [DataMember] public int Fps { get; set; }
         [DataMember(EmitDefaultValue = false)] public bool? AutoMinimize { get; set; }
-        [DataMember(EmitDefaultValue = false)] public string AudioMode { get; set; }
         [DataMember(EmitDefaultValue = false)] public int? AudioVolume { get; set; }
+
+        // Legacy fields kept only for smooth migration from older configs
+        [DataMember(EmitDefaultValue = false)] public string Method { get; set; }
+        [DataMember(EmitDefaultValue = false)] public int Fps { get; set; }
+        [DataMember(EmitDefaultValue = false)] public string AudioMode { get; set; }
 
         public AppRule()
         {
             Name = "";
-            Method = LimitMethods.Smart;
             Mute = true;
             LimitFps = false;
-            Fps = LimitMethods.DefaultBudgetPercent;
             AutoMinimize = false;
-            AudioMode = AudioModes.Attenuate;
             AudioVolume = AudioModes.DefaultVolume;
         }
 
@@ -75,6 +51,18 @@ namespace GameMuteHelper.Models
         public int EffectiveVolumePercent
         {
             get { return AudioModes.ClampVolume(AudioVolume.HasValue ? AudioVolume.Value : AudioModes.DefaultVolume); }
+        }
+
+        public AppRule Clone()
+        {
+            return new AppRule
+            {
+                Name = Name,
+                Mute = Mute,
+                LimitFps = LimitFps,
+                AutoMinimize = AutoMinimize,
+                AudioVolume = AudioVolume
+            };
         }
     }
 
@@ -93,7 +81,7 @@ namespace GameMuteHelper.Models
 
         public ConfigData()
         {
-            Version = "4.1";
+            Version = "5.0";
             DebounceMs = 500;
             FadeMs = 500;
             Apps = new List<AppRule>();

@@ -19,7 +19,21 @@ namespace GameMuteHelper.Win32
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool DestroyIcon(IntPtr hIcon);
 
-        // --- Window / Foreground ---
+        // --- Window / Foreground / Events ---
+        public delegate void WinEventDelegate(
+            IntPtr hWinEventHook, uint eventType, IntPtr hwnd,
+            int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
+
+        public delegate bool EnumChildProc(IntPtr hWnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetWinEventHook(
+            uint eventMin, uint eventMax, IntPtr hmodWinEventProc,
+            WinEventDelegate lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
+
         [DllImport("user32.dll")]
         public static extern IntPtr GetForegroundWindow();
 
@@ -35,7 +49,13 @@ namespace GameMuteHelper.Win32
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         public static extern int GetWindowText(IntPtr hWnd, StringBuilder s, int n);
 
-        // --- Process & Kernel ---
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+
+        [DllImport("user32.dll")]
+        public static extern bool EnumChildWindows(IntPtr hWndParent, EnumChildProc lpEnumFunc, IntPtr lParam);
+
+        // --- Process & Scheduling ---
         [DllImport("kernel32.dll")]
         public static extern IntPtr GetCurrentProcess();
 
@@ -47,9 +67,6 @@ namespace GameMuteHelper.Win32
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern bool QueryFullProcessImageName(IntPtr hProcess, int flags, StringBuilder exeName, ref int size);
-
-        [DllImport("kernel32.dll")]
-        public static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern uint GetPriorityClass(IntPtr hProcess);
@@ -67,28 +84,11 @@ namespace GameMuteHelper.Win32
         public static extern bool SetProcessInformation(IntPtr hProcess, int processInformationClass, IntPtr processInformation, uint processInformationSize);
 
         [DllImport("ntdll.dll")]
-        public static extern int NtSetInformationProcess(IntPtr processHandle, int processInformationClass, ref int processInformation, int processInformationLength);
-
-        // --- Job Object ---
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        public static extern IntPtr CreateJobObject(IntPtr attributes, string name);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        public static extern bool SetInformationJobObject(IntPtr job, int infoClass, IntPtr info, uint infoLength);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
-
-        // --- NT API ---
-        [DllImport("ntdll.dll")]
         public static extern int NtQueryInformationProcess(IntPtr hProcess, int pic,
             ref ProcessBasicInformation pbi, int cb, out int pSize);
 
         [DllImport("ntdll.dll")]
-        public static extern int NtSuspendProcess(IntPtr processHandle);
-
-        [DllImport("ntdll.dll")]
-        public static extern int NtResumeProcess(IntPtr processHandle);
+        public static extern int NtSetInformationProcess(IntPtr processHandle, int processInformationClass, ref int processInformation, int processInformationLength);
 
         [StructLayout(LayoutKind.Sequential)]
         public struct ProcessBasicInformation
@@ -150,13 +150,41 @@ namespace GameMuteHelper.Win32
             try { DwmSetWindowAttribute(hwnd, 33, ref corner, sizeof(int)); } catch { }
         }
 
+        // 获取当前真正活跃的前台进程 PID（兼容 UWP ApplicationFrameHost，排除最小化窗口）
         public static int GetActiveForegroundPid()
         {
             IntPtr h = GetForegroundWindow();
             if (h == IntPtr.Zero || IsIconic(h)) return 0;
-            uint pid;
-            GetWindowThreadProcessId(h, out pid);
-            return (int)pid;
+            return ResolveWindowPid(h);
+        }
+
+        public static int ResolveWindowPid(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return 0;
+            uint hostPid;
+            GetWindowThreadProcessId(hwnd, out hostPid);
+            if (hostPid == 0) return 0;
+
+            // 若是 UWP 宿主窗口（ApplicationFrameWindow），查找其内部真正的 CoreWindow PID
+            StringBuilder cls = new StringBuilder(64);
+            if (GetClassName(hwnd, cls, cls.Capacity) > 0 &&
+                string.Equals(cls.ToString(), "ApplicationFrameWindow", StringComparison.Ordinal))
+            {
+                uint realPid = 0;
+                EnumChildWindows(hwnd, delegate(IntPtr child, IntPtr lParam)
+                {
+                    uint cpid;
+                    GetWindowThreadProcessId(child, out cpid);
+                    if (cpid != 0 && cpid != hostPid)
+                    {
+                        realPid = cpid;
+                        return false;
+                    }
+                    return true;
+                }, IntPtr.Zero);
+                if (realPid != 0) return (int)realPid;
+            }
+            return (int)hostPid;
         }
 
         public static string GetWindowTitle(IntPtr h)

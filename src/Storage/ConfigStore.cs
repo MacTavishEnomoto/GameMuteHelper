@@ -50,7 +50,7 @@ namespace GameMuteHelper.Storage
                 try
                 {
                     if (string.IsNullOrEmpty(AppLogger.ConfigPath)) AppLogger.Init();
-                    data.Version = "4.0";
+                    data.Version = "5.0";
                     data.Watch = null;
                     data.TargetFps = null;
                     data.LimitFps = null;
@@ -61,31 +61,35 @@ namespace GameMuteHelper.Storage
                     using (MemoryStream ms = new MemoryStream())
                     {
                         ser.WriteObject(ms, data);
-                        byte[] bytes = ms.ToArray();
-                        string tmpPath = AppLogger.ConfigPath + ".tmp";
-                        File.WriteAllBytes(tmpPath, bytes);
-                        if (File.Exists(AppLogger.ConfigPath))
-                        {
-                            try
-                            {
-                                File.Replace(tmpPath, AppLogger.ConfigPath, null);
-                            }
-                            catch
-                            {
-                                File.Copy(tmpPath, AppLogger.ConfigPath, true);
-                                try { File.Delete(tmpPath); } catch { }
-                            }
-                        }
-                        else
-                        {
-                            File.Move(tmpPath, AppLogger.ConfigPath);
-                        }
+                        AtomicWrite(AppLogger.ConfigPath, ms.ToArray());
                     }
                 }
                 catch (Exception ex)
                 {
                     AppLogger.Log("Save config failed: " + ex.Message, "ERROR");
                 }
+            }
+        }
+
+        public static void AtomicWrite(string path, byte[] bytes)
+        {
+            string tmpPath = path + ".tmp";
+            File.WriteAllBytes(tmpPath, bytes);
+            if (File.Exists(path))
+            {
+                try
+                {
+                    File.Replace(tmpPath, path, null);
+                }
+                catch
+                {
+                    File.Copy(tmpPath, path, true);
+                    try { File.Delete(tmpPath); } catch { }
+                }
+            }
+            else
+            {
+                File.Move(tmpPath, path);
             }
         }
 
@@ -100,14 +104,12 @@ namespace GameMuteHelper.Storage
 
             if (data.Apps.Count == 0 && data.Watch != null && data.Watch.Count > 0)
             {
-                int legacyFps = (data.TargetFps.HasValue && data.TargetFps.Value >= 1 && data.TargetFps.Value <= 240)
-                    ? data.TargetFps.Value : 5;
                 bool legacyLimit = data.LimitFps.HasValue && data.LimitFps.Value;
                 for (int i = 0; i < data.Watch.Count; i++)
                 {
                     string w = data.Watch[i];
                     if (string.IsNullOrEmpty(w)) continue;
-                    data.Apps.Add(new AppRule { Name = w, Mute = true, LimitFps = legacyLimit, Fps = legacyFps });
+                    data.Apps.Add(new AppRule { Name = w, Mute = true, LimitFps = legacyLimit });
                 }
                 data.Watch = null;
                 data.TargetFps = null;
@@ -117,15 +119,15 @@ namespace GameMuteHelper.Storage
             for (int i = 0; i < data.Apps.Count; i++)
             {
                 AppRule r = data.Apps[i];
-                r.Method = LimitMethods.Normalize(r.Method);
-                r.Fps = LimitMethods.Clamp(r.Fps);
-                // 旧配置里的完全静音自动迁移为 1% 音量
                 bool wasLegacyMute = string.Equals(r.AudioMode, "mute", StringComparison.OrdinalIgnoreCase);
-                r.AudioMode = AudioModes.Attenuate;
                 r.AudioVolume = wasLegacyMute
                     ? AudioModes.MinVolumePercent
                     : AudioModes.ClampVolume(r.AudioVolume.HasValue ? r.AudioVolume.Value : AudioModes.DefaultVolume);
                 if (!r.AutoMinimize.HasValue) r.AutoMinimize = false;
+                // 清理旧版残留字段，下次保存即输出干净 JSON
+                r.Method = null;
+                r.Fps = 0;
+                r.AudioMode = null;
             }
         }
     }
