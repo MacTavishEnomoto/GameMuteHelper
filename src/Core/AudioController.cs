@@ -1,40 +1,35 @@
 using System;
 using System.Collections.Generic;
 using GameMuteHelper.Models;
-using GameMuteHelper.Storage;
 
 namespace GameMuteHelper.Core
 {
-    // 单线程声明式自愈音频控制器（仅在 MonitorEngine 线程中运行，无锁、无竞态）：
-    // - 每次对账直接比对 Windows Core Audio 真实音量与期望音量；游戏切场景重置音量时自动纠偏。
-    // - 持久化未恢复应用的真实原音量（recovery.json），即使本程序强杀/重启后先开游戏再开本程序，也能恢复真实原音量。
-    // - 诚实汇报状态：仅当音量实际已降低或成功写入渐变时才上报生效百分比，不向 UI 谎报状态。
+    // 极简确定性音频控制器（零猜测、永不卡死）：
+    // - 开启降音量后：前台一律目标 100%（并取消静音），后台一律目标设定百分比（1%–90%，并取消静音）；
+    // - 暂停/移除/关闭开关/退出时：立即将干预过的会话恢复到 100%；
+    // - 仅由 MonitorEngine 的单一 MTA 线程调用，无锁无竞态。
     internal sealed class AudioController
     {
-        private sealed class SessionTrack
+        private sealed class FadeTrack
         {
             public string DeviceId;
             public string InstanceId;
             public uint Pid;
             public string AppName;
-            public bool OriginalMuted;
-            public float OriginalVolume;
-            public bool WeAttenuated;
+            public bool TouchedByUs;
             public bool Fading;
             public float FadeFrom;
             public float FadeTo;
-            public float LastWrittenVolume = -1f;
+            public float LastWritten = -1f;
             public DateTime FadeStartUtc;
-            public DateTime FadeRetryAfterUtc;
-            public bool RemoveAfterFade;
+            public DateTime RetryAfterUtc;
             public DateTime LastSeenUtc;
         }
 
         private const float VolumeEpsilon = 0.015f;
 
-        private readonly Dictionary<string, SessionTrack> _tracks =
-            new Dictionary<string, SessionTrack>(StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<string, RecoveryEntry> _recovery;
+        private readonly Dictionary<string, FadeTrack> _tracks =
+            new Dictionary<string, FadeTrack>(StringComparer.OrdinalIgnoreCase);
 
         public int FadeMs { get; set; }
         public event Action<string> StatusMessage;
@@ -43,9 +38,10 @@ namespace GameMuteHelper.Core
         {
             get
             {
-                foreach (SessionTrack t in _tracks.Values)
+                foreach (FadeTrack t in _tracks.Values)
                 {
-                    if (t.WeAttenuated || t.Fading) return true;
+                    if (t.TouchedByUs && (t.Fading || (t.LastWritten >= 0f && t.LastWritten < 0.985f)))
+                        return true;
                 }
                 return false;
             }
@@ -55,7 +51,7 @@ namespace GameMuteHelper.Core
         {
             get
             {
-                foreach (SessionTrack t in _tracks.Values)
+                foreach (FadeTrack t in _tracks.Values)
                 {
                     if (t.Fading) return true;
                 }
@@ -66,7 +62,6 @@ namespace GameMuteHelper.Core
         public AudioController()
         {
             FadeMs = 500;
-            _recovery = RecoveryStore.Load();
         }
 
         private void Emit(string msg)
@@ -74,81 +69,66 @@ namespace GameMuteHelper.Core
             if (StatusMessage != null && !string.IsNullOrEmpty(msg)) StatusMessage(msg);
         }
 
-        private SessionTrack FindLiveTrackByPid(uint pid, DateTime now)
-        {
-            if (pid == 0) return null;
-            foreach (SessionTrack t in _tracks.Values)
-            {
-                if (t.Pid == pid && (now - t.LastSeenUtc).TotalSeconds <= 5.0) return t;
-            }
-            return null;
-        }
-
-        private void MarkRecoveryPending(string appName, float origVol, bool origMuted)
-        {
-            if (string.IsNullOrEmpty(appName)) return;
-            RecoveryEntry existing;
-            if (_recovery.TryGetValue(appName, out existing)
-                && Math.Abs(existing.OriginalVolume - origVol) < 0.01f
-                && existing.OriginalMuted == origMuted)
-            {
-                return;
-            }
-            _recovery[appName] = new RecoveryEntry
-            {
-                AppName = appName,
-                OriginalVolume = origVol,
-                OriginalMuted = origMuted,
-                SavedUtcTicks = DateTime.UtcNow.Ticks
-            };
-            RecoveryStore.Save(_recovery);
-        }
-
-        private void ClearRecoveryIfNoActiveTrack(string appName)
-        {
-            if (string.IsNullOrEmpty(appName) || !_recovery.ContainsKey(appName)) return;
-            foreach (SessionTrack t in _tracks.Values)
-            {
-                if (string.Equals(t.AppName, appName, StringComparison.OrdinalIgnoreCase) && (t.WeAttenuated || t.Fading))
-                    return;
-            }
-            _recovery.Remove(appName);
-            RecoveryStore.Save(_recovery);
-        }
-
-        // 后台降音量对账：返回当前是否已实际生效（诚实反馈，不谎报）
+        // 后台目标：设定百分比（1%–90%）
         public bool EnforceBackground(AudioSessionInfo s, string appName, AppRule rule, DateTime now, out int appliedPct)
         {
             appliedPct = 0;
+            int wantPct = rule.EffectiveVolumePercent;
+            float target = wantPct / 100f;
+            bool ok = DriveToTarget(s, appName, target, now,
+                string.Format("{0} 切至后台 · 音量降至 {1}%", appName, wantPct));
+            if (ok) appliedPct = wantPct;
+            return ok;
+        }
+
+        // 前台目标：开启降音量规则时一律 100%；关闭规则时仅把我们动过的会话恢复到 100%
+        public void EnforceForeground(AudioSessionInfo s, string appName, bool ruleAudioEnabled, DateTime now)
+        {
+            if (string.IsNullOrEmpty(s.InstanceId)) return;
+            if (!ruleAudioEnabled && !_tracks.ContainsKey(s.InstanceId)) return;
+
+            DriveToTarget(s, appName, 1.0f, now, appName + " 切回前台 · 音量恢复 100%");
+
+            FadeTrack t;
+            if (!ruleAudioEnabled && _tracks.TryGetValue(s.InstanceId, out t) && !t.Fading && t.LastWritten >= 0.985f)
+            {
+                _tracks.Remove(s.InstanceId);
+            }
+        }
+
+        private bool DriveToTarget(AudioSessionInfo s, string appName, float target, DateTime now, string statusMsg)
+        {
             if (string.IsNullOrEmpty(s.InstanceId)) return false;
 
-            SessionTrack track;
+            FadeTrack track;
             if (!_tracks.TryGetValue(s.InstanceId, out track))
             {
-                track = CreateTrackForSession(s, appName, now);
+                track = new FadeTrack
+                {
+                    DeviceId = s.DeviceId,
+                    InstanceId = s.InstanceId,
+                    Pid = s.Pid,
+                    AppName = appName,
+                    LastSeenUtc = now
+                };
                 _tracks[s.InstanceId] = track;
             }
             track.DeviceId = s.DeviceId;
             track.AppName = appName;
             track.LastSeenUtc = now;
 
-            // 若用户手动在音量合成器里静音了该程序，保持原状不覆盖
-            if (track.OriginalMuted && s.Muted)
+            // 统一取消静音，确保纯靠音量百分比生效（1% 即接近静音，前台 100% 必有声音）
+            if (s.Muted)
             {
-                return false;
+                AudioEngine.SetMute(s.DeviceId, s.InstanceId, false);
             }
-
-            int wantPct = rule.EffectiveVolumePercent;
-            float target = Math.Min(track.OriginalVolume, wantPct / 100f);
-            track.RemoveAfterFade = false;
 
             if (Math.Abs(s.Volume - target) < VolumeEpsilon)
             {
-                track.WeAttenuated = true;
                 track.Fading = false;
-                track.LastWrittenVolume = s.Volume;
-                MarkRecoveryPending(appName, track.OriginalVolume, track.OriginalMuted);
-                appliedPct = wantPct;
+                track.LastWritten = s.Volume;
+                if (target < 0.985f) track.TouchedByUs = true;
+                else track.TouchedByUs = false;
                 return true;
             }
 
@@ -159,147 +139,48 @@ namespace GameMuteHelper.Core
                 {
                     if (AudioEngine.SetVolume(s.DeviceId, s.InstanceId, target))
                     {
-                        track.LastWrittenVolume = target;
-                        track.WeAttenuated = true;
                         track.Fading = false;
-                        MarkRecoveryPending(appName, track.OriginalVolume, track.OriginalMuted);
-                        Emit(string.Format("{0} 切至后台 · 音量已降至 {1}%", appName, wantPct));
-                        appliedPct = wantPct;
+                        track.LastWritten = target;
+                        track.TouchedByUs = (target < 0.985f);
+                        Emit(statusMsg);
                         return true;
                     }
                     return false;
                 }
                 else
                 {
-                    // 立即先写第一帧渐变步进，确认 COM 可写后再进入渐变态
                     float firstStep = s.Volume + (target - s.Volume) * Math.Min(1f, 50f / FadeMs);
                     if (AudioEngine.SetVolume(s.DeviceId, s.InstanceId, firstStep))
                     {
-                        track.WeAttenuated = true;
+                        track.TouchedByUs = true;
                         track.Fading = true;
                         track.FadeFrom = s.Volume;
                         track.FadeTo = target;
-                        track.LastWrittenVolume = firstStep;
+                        track.LastWritten = firstStep;
                         track.FadeStartUtc = now;
-                        track.FadeRetryAfterUtc = DateTime.MinValue;
-                        MarkRecoveryPending(appName, track.OriginalVolume, track.OriginalMuted);
-                        Emit(string.Format("{0} 切至后台 · 音量渐降至 {1}%", appName, wantPct));
-                        appliedPct = wantPct;
+                        track.RetryAfterUtc = DateTime.MinValue;
+                        Emit(statusMsg);
                         return true;
                     }
                     return false;
                 }
             }
 
-            // 已在渐变中：仅当最近一次写入未失败时才汇报生效
-            if (track.LastWrittenVolume >= 0f && now >= track.FadeRetryAfterUtc)
-            {
-                appliedPct = wantPct;
-                return true;
-            }
-            return false;
+            return track.LastWritten >= 0f && now >= track.RetryAfterUtc;
         }
 
-        // 前台或关闭降音量开关时的恢复对账
-        public void EnforceForeground(AudioSessionInfo s, string appName, bool ruleAudioEnabled, bool appActive, DateTime now)
-        {
-            if (string.IsNullOrEmpty(s.InstanceId)) return;
-
-            SessionTrack track;
-            if (!_tracks.TryGetValue(s.InstanceId, out track))
-            {
-                // 崩溃/重启后残留清理：如果 recovery.json 记录了上次未恢复的原音量，且当前程序在前台，自动恢复一次
-                RecoveryEntry rec;
-                if (ruleAudioEnabled && appActive && _recovery.TryGetValue(appName, out rec))
-                {
-                    bool needUnmute = s.Muted && !rec.OriginalMuted;
-                    bool needVol = s.Volume + VolumeEpsilon < rec.OriginalVolume;
-                    if (needUnmute || needVol)
-                    {
-                        bool ok1 = !needUnmute || AudioEngine.SetMute(s.DeviceId, s.InstanceId, rec.OriginalMuted);
-                        bool ok2 = !needVol || AudioEngine.SetVolume(s.DeviceId, s.InstanceId, rec.OriginalVolume);
-                        if (ok1 && ok2)
-                        {
-                            _recovery.Remove(appName);
-                            RecoveryStore.Save(_recovery);
-                            AppLogger.Log(string.Format("Recovered leftover audio on foreground: {0} pid={1} -> vol={2:0.00}",
-                                appName, s.Pid, rec.OriginalVolume), "INFO");
-                            Emit(appName + " · 已自动恢复上次残留音量");
-                        }
-                    }
-                    else
-                    {
-                        _recovery.Remove(appName);
-                        RecoveryStore.Save(_recovery);
-                    }
-                }
-                return;
-            }
-
-            track.DeviceId = s.DeviceId;
-            track.LastSeenUtc = now;
-
-            // 若意外被静音且原值非静音，先解除
-            bool muteOk = true;
-            if (s.Muted && !track.OriginalMuted)
-            {
-                muteOk = AudioEngine.SetMute(s.DeviceId, s.InstanceId, false);
-            }
-
-            bool volNeedsRestore = Math.Abs(s.Volume - track.OriginalVolume) >= VolumeEpsilon;
-            if (track.WeAttenuated || volNeedsRestore)
-            {
-                if (FadeMs <= 0 || !volNeedsRestore)
-                {
-                    if (!volNeedsRestore || AudioEngine.SetVolume(s.DeviceId, s.InstanceId, track.OriginalVolume))
-                    {
-                        track.WeAttenuated = false;
-                        track.Fading = false;
-                        track.LastWrittenVolume = track.OriginalVolume;
-                    }
-                    else
-                    {
-                        return;
-                    }
-                }
-                else
-                {
-                    bool alreadyFadingUp = track.Fading && track.RemoveAfterFade
-                        && Math.Abs(track.FadeTo - track.OriginalVolume) < VolumeEpsilon;
-                    if (!alreadyFadingUp)
-                    {
-                        track.Fading = true;
-                        track.FadeFrom = s.Volume;
-                        track.FadeTo = track.OriginalVolume;
-                        track.FadeStartUtc = now;
-                        track.FadeRetryAfterUtc = DateTime.MinValue;
-                        track.RemoveAfterFade = true;
-                        Emit(appName + " 切回前台 · 音量恢复中");
-                    }
-                    return;
-                }
-            }
-
-            if (muteOk)
-            {
-                _tracks.Remove(s.InstanceId);
-                ClearRecoveryIfNoActiveTrack(appName);
-                Emit(appName + " 切回前台 · 已恢复音量");
-            }
-        }
-
-        // 高频渐变步进（由 MonitorEngine 线程在有活跃渐变时每 35ms 推进）
+        // 高频渐变步进（由 MonitorEngine 线程每 35ms 推进）
         public void StepFades()
         {
             if (_tracks.Count == 0) return;
 
             DateTime now = DateTime.UtcNow;
-            List<SessionTrack> fading = null;
-            foreach (SessionTrack t in _tracks.Values)
+            List<FadeTrack> fading = null;
+            foreach (FadeTrack t in _tracks.Values)
             {
                 if (t.Fading)
                 {
-                    if (fading == null) fading = new List<SessionTrack>();
+                    if (fading == null) fading = new List<FadeTrack>();
                     fading.Add(t);
                 }
             }
@@ -308,8 +189,8 @@ namespace GameMuteHelper.Core
             int dur = FadeMs > 0 ? FadeMs : 1;
             for (int i = 0; i < fading.Count; i++)
             {
-                SessionTrack t = fading[i];
-                if (now < t.FadeRetryAfterUtc) continue;
+                FadeTrack t = fading[i];
+                if (now < t.RetryAfterUtc) continue;
 
                 double progress = (now - t.FadeStartUtc).TotalMilliseconds / dur;
                 if (progress > 1.0) progress = 1.0;
@@ -317,13 +198,13 @@ namespace GameMuteHelper.Core
 
                 if (AudioEngine.SetVolume(t.DeviceId, t.InstanceId, level))
                 {
-                    t.LastWrittenVolume = level;
+                    t.LastWritten = level;
                 }
                 else
                 {
-                    t.FadeFrom = t.LastWrittenVolume >= 0f ? t.LastWrittenVolume : t.FadeFrom;
+                    t.FadeFrom = t.LastWritten >= 0f ? t.LastWritten : t.FadeFrom;
                     t.FadeStartUtc = now;
-                    t.FadeRetryAfterUtc = now.AddMilliseconds(400);
+                    t.RetryAfterUtc = now.AddMilliseconds(400);
                     continue;
                 }
 
@@ -331,12 +212,10 @@ namespace GameMuteHelper.Core
                 {
                     t.Fading = false;
                     t.FadeFrom = t.FadeTo;
-                    if (t.RemoveAfterFade)
+                    if (t.FadeTo >= 0.985f)
                     {
-                        t.WeAttenuated = false;
+                        t.TouchedByUs = false;
                         _tracks.Remove(t.InstanceId);
-                        ClearRecoveryIfNoActiveTrack(t.AppName);
-                        Emit((string.IsNullOrEmpty(t.AppName) ? "应用" : t.AppName) + " · 音量已恢复");
                     }
                 }
             }
@@ -345,48 +224,44 @@ namespace GameMuteHelper.Core
         public void RestoreImmediateForApp(string appName)
         {
             List<string> done = new List<string>();
-            foreach (KeyValuePair<string, SessionTrack> kv in _tracks)
+            foreach (KeyValuePair<string, FadeTrack> kv in _tracks)
             {
-                SessionTrack t = kv.Value;
+                FadeTrack t = kv.Value;
                 if (!string.Equals(t.AppName, appName, StringComparison.OrdinalIgnoreCase)) continue;
                 t.Fading = false;
-                if (!t.WeAttenuated || AudioEngine.SetVolume(t.DeviceId, t.InstanceId, t.OriginalVolume))
+                if (AudioEngine.SetVolume(t.DeviceId, t.InstanceId, 1.0f))
                 {
-                    t.WeAttenuated = false;
+                    t.TouchedByUs = false;
+                    t.LastWritten = 1.0f;
                     done.Add(kv.Key);
                 }
             }
             for (int i = 0; i < done.Count; i++) _tracks.Remove(done[i]);
-            ClearRecoveryIfNoActiveTrack(appName);
         }
 
         public void RestoreAllImmediate(bool clearAll)
         {
             List<string> done = new List<string>();
-            foreach (KeyValuePair<string, SessionTrack> kv in _tracks)
+            foreach (KeyValuePair<string, FadeTrack> kv in _tracks)
             {
-                SessionTrack t = kv.Value;
+                FadeTrack t = kv.Value;
                 t.Fading = false;
-                if (!t.WeAttenuated || AudioEngine.SetVolume(t.DeviceId, t.InstanceId, t.OriginalVolume))
+                if (AudioEngine.SetVolume(t.DeviceId, t.InstanceId, 1.0f))
                 {
-                    t.WeAttenuated = false;
+                    t.TouchedByUs = false;
+                    t.LastWritten = 1.0f;
                     done.Add(kv.Key);
                 }
             }
             for (int i = 0; i < done.Count; i++) _tracks.Remove(done[i]);
             if (clearAll) _tracks.Clear();
-            if (_tracks.Count == 0 && _recovery.Count > 0)
-            {
-                _recovery.Clear();
-                RecoveryStore.Save(_recovery);
-            }
         }
 
         public void CleanupExpired(HashSet<string> aliveSessionIds, HashSet<int> livePids, DateTime now)
         {
             DateTime staleCutoff = now.AddSeconds(-15);
             List<string> expired = null;
-            foreach (KeyValuePair<string, SessionTrack> kv in _tracks)
+            foreach (KeyValuePair<string, FadeTrack> kv in _tracks)
             {
                 if (aliveSessionIds.Contains(kv.Key)) continue;
                 bool pidDead = kv.Value.Pid > 0 && !livePids.Contains((int)kv.Value.Pid);
@@ -400,49 +275,11 @@ namespace GameMuteHelper.Core
             for (int i = 0; i < expired.Count; i++)
             {
                 string id = expired[i];
-                SessionTrack t = _tracks[id];
+                FadeTrack t = _tracks[id];
                 t.Fading = false;
-                if (t.WeAttenuated) AudioEngine.SetVolume(t.DeviceId, t.InstanceId, t.OriginalVolume);
+                if (t.TouchedByUs) AudioEngine.SetVolume(t.DeviceId, t.InstanceId, 1.0f);
                 _tracks.Remove(id);
             }
-        }
-
-        private SessionTrack CreateTrackForSession(AudioSessionInfo s, string appName, DateTime now)
-        {
-            SessionTrack track = new SessionTrack
-            {
-                DeviceId = s.DeviceId,
-                InstanceId = s.InstanceId,
-                Pid = s.Pid,
-                AppName = appName,
-                OriginalMuted = s.Muted,
-                OriginalVolume = s.Volume,
-                LastSeenUtc = now
-            };
-
-            // 1. 同 PID 短暂重建音频会话：继承原值
-            SessionTrack legacy = FindLiveTrackByPid(s.Pid, now);
-            if (legacy != null)
-            {
-                track.OriginalMuted = legacy.OriginalMuted;
-                track.OriginalVolume = legacy.OriginalVolume;
-                if (s.Volume + VolumeEpsilon < track.OriginalVolume) track.WeAttenuated = true;
-                return track;
-            }
-
-            // 2. 持久化崩溃恢复记录：即使本程序重启后再打开，也能还原真实原音量
-            RecoveryEntry rec;
-            if (_recovery.TryGetValue(appName, out rec))
-            {
-                if (s.Volume + VolumeEpsilon < rec.OriginalVolume)
-                {
-                    track.OriginalMuted = rec.OriginalMuted;
-                    track.OriginalVolume = rec.OriginalVolume;
-                    track.WeAttenuated = true;
-                }
-            }
-
-            return track;
         }
     }
 }

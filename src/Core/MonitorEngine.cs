@@ -508,7 +508,7 @@ namespace GameMuteHelper.Core
                     }
                     else
                     {
-                        _audio.EnforceForeground(s, name, rule.Mute, active, now);
+                        _audio.EnforceForeground(s, name, rule.Mute, now);
                     }
                 }
 
